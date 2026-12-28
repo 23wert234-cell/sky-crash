@@ -17,6 +17,7 @@ pub fn select_top_candidates(
     let selected: Vec<&UIElement> = if elements.len() <= limit {
         elements.iter().collect()
     } else {
+        let query_lower = query_text.to_lowercase();
         let query_tokens: HashSet<String> = tokenize(query_text);
         let mut scored: Vec<(i32, usize, &UIElement)> = elements
             .iter()
@@ -33,8 +34,10 @@ pub fn select_top_candidates(
                 let overlap = query_tokens.intersection(&el_tokens).count() as i32;
                 score += overlap * 20;
                 let lower_lbl = el.label.to_lowercase();
-                if !lower_lbl.is_empty() && query_text.to_lowercase().contains(&lower_lbl) {
+                if !lower_lbl.is_empty() && query_lower.contains(&lower_lbl) {
                     score += 35;
+                } else if query_lower.len() >= 3 && lower_lbl.contains(&query_lower) {
+                    score += 25;
                 }
                 (score, idx, el)
             })
@@ -69,6 +72,7 @@ fn tokenize(s: &str) -> HashSet<String> {
 fn role_priority_bonus(role: &str) -> i32 {
     match role {
         "btn" | "tab" | "menuitem" => 12,
+        "ocr_text" => 11,
         "link" | "chk" | "toggle" | "radio" => 10,
         "input" | "select" => 8,
         _ => 3,
@@ -129,6 +133,18 @@ pub enum D1RouteDecision {
         prob: f64,
         destructive_prob: f64,
     },
+    ScrollDown {
+        destructive_prob: f64,
+    },
+    ScrollUp {
+        destructive_prob: f64,
+    },
+    PressEnter {
+        destructive_prob: f64,
+    },
+    NextTab {
+        destructive_prob: f64,
+    },
     NeedGeneration {
         destructive_prob: f64,
     },
@@ -168,6 +184,18 @@ pub fn interpret_d1_decision(resp: &D1Response, cfg: &D1OmniConfig) -> D1RouteDe
 
     match mode {
         "done" if mode_prob >= cfg.subgoal_done_threshold => D1RouteDecision::Done,
+        "scroll_down" if mode_prob >= cfg.click_mode_threshold => {
+            D1RouteDecision::ScrollDown { destructive_prob }
+        }
+        "scroll_up" if mode_prob >= cfg.click_mode_threshold => {
+            D1RouteDecision::ScrollUp { destructive_prob }
+        }
+        "press_enter" if mode_prob >= cfg.click_mode_threshold => {
+            D1RouteDecision::PressEnter { destructive_prob }
+        }
+        "next_tab" if mode_prob >= cfg.click_mode_threshold => {
+            D1RouteDecision::NextTab { destructive_prob }
+        }
         "need_vision" => D1RouteDecision::NeedVision,
         "need_generation" => D1RouteDecision::NeedGeneration { destructive_prob },
         "click_candidate" if mode_prob >= cfg.click_mode_threshold => {
@@ -289,5 +317,56 @@ mod tests {
                 destructive_prob: 0.05
             }
         );
+    }
+
+    #[test]
+    fn routes_fast_browser_and_scroll_modes_for_d1() {
+        let cfg = D1OmniConfig::default();
+        for (mode, expected) in [
+            (
+                "scroll_down",
+                D1RouteDecision::ScrollDown {
+                    destructive_prob: 0.0,
+                },
+            ),
+            (
+                "scroll_up",
+                D1RouteDecision::ScrollUp {
+                    destructive_prob: 0.0,
+                },
+            ),
+            (
+                "press_enter",
+                D1RouteDecision::PressEnter {
+                    destructive_prob: 0.0,
+                },
+            ),
+            (
+                "next_tab",
+                D1RouteDecision::NextTab {
+                    destructive_prob: 0.0,
+                },
+            ),
+        ] {
+            let mut answers = HashMap::new();
+            answers.insert(
+                "next_mode".to_string(),
+                D1Answer {
+                    kind: "choice".to_string(),
+                    noul: None,
+                    choice: Some(mode.to_string()),
+                    probabilities: HashMap::from([(mode.to_string(), 0.91)]),
+                    score: None,
+                },
+            );
+            let resp = D1Response {
+                model: "d1-omni-600m".to_string(),
+                answers,
+                input_tokens: 50,
+                output_tokens: 0,
+                latency_ms: 25,
+            };
+            assert_eq!(interpret_d1_decision(&resp, &cfg), expected);
+        }
     }
 }

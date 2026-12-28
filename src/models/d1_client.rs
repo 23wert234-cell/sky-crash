@@ -232,8 +232,12 @@ impl D1OmniClient {
                 "type": "choice",
                 "instructions": "What is the single best next step?",
                 "criteria": {
-                    "click_candidate": "Click one of the candidate UI elements listed in target_element.",
-                    "need_generation": "Must type text, press a keyboard shortcut, scroll, or launch/focus an app.",
+                    "click_candidate": "Click one of the candidate UI elements listed in target_element (including OCR text buttons/tabs/links).",
+                    "scroll_down": "Scroll down the active page/pane to reveal the target button or content.",
+                    "scroll_up": "Scroll up the active page/pane to reveal the target button or content.",
+                    "press_enter": "Press Enter to submit a focused form, search box, URL bar, or chat message.",
+                    "next_tab": "Switch to the next browser tab (Ctrl+Tab) to find the requested site/page.",
+                    "need_generation": "Must type specific text, use a special shortcut, or launch/focus an app.",
                     "need_vision": "Required target is missing from UI text (canvas/image/custom widget).",
                     "escalate_s2": "Ambiguous, stuck, or requires multi-step reasoning from Qwen 4.",
                     "done": "The overall GOAL is completely finished."

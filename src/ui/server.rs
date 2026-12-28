@@ -1392,7 +1392,7 @@ const SITE_ALIASES: &[(&str, &str, &str)] = &[
 /// - `"go to chatgpt.com"`, `"Open up YouTube dot com."`, `"navigate to https://github.com/..."`
 /// - `"go to Discord"`, `"Hugging face"`, `"gmail om"`, or bare domains like `"youtube.com"`.
 fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
-    let mut lower = goal
+    let lower = goal
         .trim()
         .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ','))
         .trim()

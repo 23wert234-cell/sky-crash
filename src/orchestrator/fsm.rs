@@ -447,14 +447,59 @@ impl Orchestrator {
             let mut attach_vision = opts.force_vision;
 
             // Pre-step deterministic escalation checks:
-            // On empty AT-SPI2 trees (e.g. Helium/Electron/Discord), attach a screenshot and let
-            // fast Tier 0 `d1-omni` inspect it FIRST instead of blindly burning 10-20s in Tier 2!
+            // On empty/sparse AT-SPI2 trees (e.g. Helium/Electron/Discord), capture a screenshot
+            // and run fast Tesseract OCR so visible buttons/tabs/links become clickable `UIElement`s
+            // that Tier 0 `d1-omni` can pick and click directly without burning 10-20s in Tier 2!
             if !snap.a11y_available
                 || snap.elements.len() < self.cfg.perception.min_elements_before_vision
             {
                 attach_vision = true;
                 if pending_vision.is_none() {
                     pending_vision = self.desktop.capture_vision(&snap).await.ok();
+                }
+                if snap.elements.len() < self.cfg.perception.min_elements_before_vision {
+                    if let Some(ref vf) = pending_vision {
+                        use base64::Engine as _;
+                        if let Ok(img_bytes) =
+                            base64::engine::general_purpose::STANDARD.decode(&vf.jpeg_b64)
+                        {
+                            let sw = vf.scaled_width.max(1) as f64;
+                            let sh = vf.scaled_height.max(1) as f64;
+                            let sx = (vf.logical_width as f64) / sw;
+                            let sy = (vf.logical_height as f64) / sh;
+                            let start_id = snap
+                                .elements
+                                .iter()
+                                .map(|e| e.id)
+                                .max()
+                                .map(|m| m + 1)
+                                .unwrap_or(1);
+                            if let Ok(ocr_elems) =
+                                crate::perception::ocr::extract_ocr_elements_from_png(
+                                    &img_bytes,
+                                    sx,
+                                    sy,
+                                    vf.origin_x,
+                                    vf.origin_y,
+                                    start_id,
+                                    self.cfg.models.d1_omni.max_candidates.max(24),
+                                )
+                                .await
+                            {
+                                if !ocr_elems.is_empty() {
+                                    let mut ocr_lines = String::new();
+                                    for el in &ocr_elems {
+                                        ocr_lines.push_str(&format!(
+                                            "\n[{}] ocr_text \"{}\" @ ({},{})",
+                                            el.id, el.label, el.cx, el.cy
+                                        ));
+                                    }
+                                    snap.ui_dsl.push_str(&ocr_lines);
+                                    snap.elements.extend(ocr_elems);
+                                }
+                            }
+                        }
+                    }
                 }
             } else if unchanged_streak >= self.cfg.orchestrator.stuck_hash_threshold {
                 escalate_reason = Some("STUCK_STATE_HASH".to_string());
@@ -502,7 +547,7 @@ impl Orchestrator {
                         &recent_strs,
                         &snap.ui_dsl,
                         &cands,
-                        None,
+                        pending_vision.as_ref().map(|v| v.data_uri.as_str()),
                     )
                     .await
                 {
@@ -550,6 +595,50 @@ impl Orchestrator {
                                 ToolCall {
                                     tool: "click".to_string(),
                                     args: json!({"element_id": element_id, "button": "left"}),
+                                },
+                                destructive_prob,
+                                d1_usage,
+                            ));
+                        }
+                        D1RouteDecision::ScrollDown { destructive_prob } => {
+                            chosen_action = Some((
+                                TierName::D1Omni,
+                                ToolCall {
+                                    tool: "scroll".to_string(),
+                                    args: json!({"direction": "down", "amount": 5}),
+                                },
+                                destructive_prob,
+                                d1_usage,
+                            ));
+                        }
+                        D1RouteDecision::ScrollUp { destructive_prob } => {
+                            chosen_action = Some((
+                                TierName::D1Omni,
+                                ToolCall {
+                                    tool: "scroll".to_string(),
+                                    args: json!({"direction": "up", "amount": 5}),
+                                },
+                                destructive_prob,
+                                d1_usage,
+                            ));
+                        }
+                        D1RouteDecision::PressEnter { destructive_prob } => {
+                            chosen_action = Some((
+                                TierName::D1Omni,
+                                ToolCall {
+                                    tool: "hotkey".to_string(),
+                                    args: json!({"keys": ["Return"]}),
+                                },
+                                destructive_prob,
+                                d1_usage,
+                            ));
+                        }
+                        D1RouteDecision::NextTab { destructive_prob } => {
+                            chosen_action = Some((
+                                TierName::D1Omni,
+                                ToolCall {
+                                    tool: "hotkey".to_string(),
+                                    args: json!({"keys": ["ctrl", "Tab"]}),
                                 },
                                 destructive_prob,
                                 d1_usage,
