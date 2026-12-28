@@ -16,9 +16,9 @@ destructive_threshold = 0.65
 voice_confirm_threshold = 0.85
 
 [models.qwen4]
-base_url = "http://127.0.0.1:8002/v1"
+base_url = "http://192.168.4.148:8080/v1"
 api_key = "local-qwen4"
-model = "sky-s2"
+model = "qwen4-35b-a3b-strata"
 fast_reasoning_effort = "low"            # "none" | "low"
 smart_reasoning_effort = "high"          # "high" | "xhigh"
 hard_recovery_effort = "xhigh"
@@ -89,7 +89,7 @@ click_settle_delay_ms = 15
 
 [security]
 allow_remote_models = false
-allowed_model_hosts = ["127.0.0.1", "localhost", "192.168.4.137"]
+allowed_model_hosts = ["127.0.0.1", "localhost", "192.168.4.137", "192.168.4.148"]
 policy = "confirm_high"                  # "auto" | "confirm_high" | "confirm_all"
 confirm_backend = "cli"                  # "cli" | "voice" | "kdialog" | "zenity"
 confirm_timeout_s = 30

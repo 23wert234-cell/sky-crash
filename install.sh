@@ -127,18 +127,35 @@ fi
 
 if [ "$HYPR_NEW_SYNTAX" -eq 1 ]; then
   cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
-# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland v0.53+)
-# Add `source = ~/.config/hypr/sky-crash.conf` to ~/.config/hypr/hyprland.conf
+# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland v0.53+ / HyDE)
 
-windowrule = float 1, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrule = pin 1, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrule = size 580 76, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrule = move (monitor_w*0.5-290) 14, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrule {
+    name = sky-crash-hud-class
+    match:class = ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+    float = true
+    pin = true
+    border_size = 0
+    no_shadow = true
+    no_blur = true
+    rounding = 14
+    no_anim = true
+    size = 580 64
+    move = (monitor_w*0.5-290) 12
+}
 
-windowrule = float 1, match:title ^(.*Sky Crash HUD.*)$
-windowrule = pin 1, match:title ^(.*Sky Crash HUD.*)$
-windowrule = size 580 76, match:title ^(.*Sky Crash HUD.*)$
-windowrule = move (monitor_w*0.5-290) 14, match:title ^(.*Sky Crash HUD.*)$
+windowrule {
+    name = sky-crash-hud-title
+    match:title = ^(.*Sky Crash HUD.*)$
+    float = true
+    pin = true
+    border_size = 0
+    no_shadow = true
+    no_blur = true
+    rounding = 14
+    no_anim = true
+    size = 580 64
+    move = (monitor_w*0.5-290) 12
+}
 
 device {
     name = ydotoold-virtual-device
@@ -153,33 +170,48 @@ EOF
 else
   cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
 # Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland <0.53)
-# Add `source = ~/.config/hypr/sky-crash.conf` to ~/.config/hypr/hyprland.conf
 
 windowrulev2 = float, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
 windowrulev2 = pin, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
 windowrulev2 = noborder, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = size 580 76, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = move 50%-290 14, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = noshadow, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = rounding 14, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = size 580 64, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = move 50%-290 12, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
 
 windowrulev2 = float, title:^(.*Sky Crash HUD.*)$
 windowrulev2 = pin, title:^(.*Sky Crash HUD.*)$
+windowrulev2 = noborder, title:^(.*Sky Crash HUD.*)$
+windowrulev2 = noshadow, title:^(.*Sky Crash HUD.*)$
 
 device {
     name = ydotoold-virtual-device
     accel_profile = flat
     sensitivity = 0.0
 }
-
-# Optional global hotkeys:
-# bind = SUPER, SPACE, exec, ~/.local/bin/sky-crash hud
-# bind = SUPER, ESCAPE, exec, ~/.local/bin/sky-crash stop
 EOF
 fi
 
+# Auto-wire into HyDE (~/.config/hypr/userprefs.conf) or standard ~/.config/hypr/hyprland.conf
+SOURCE_LINE="source = ~/.config/hypr/sky-crash.conf"
+if [ -f "$HYPR_CONF_DIR/userprefs.conf" ]; then
+  if ! grep -Fq "sky-crash.conf" "$HYPR_CONF_DIR/userprefs.conf"; then
+    printf "\n# Sky Crash floating HUD overlay\n%s\n" "$SOURCE_LINE" >> "$HYPR_CONF_DIR/userprefs.conf"
+    echo "      Added '$SOURCE_LINE' -> $HYPR_CONF_DIR/userprefs.conf (HyDE)"
+  fi
+elif [ -f "$HYPR_CONF_DIR/hyprland.conf" ]; then
+  if ! grep -Fq "sky-crash.conf" "$HYPR_CONF_DIR/hyprland.conf"; then
+    printf "\n# Sky Crash floating HUD overlay\n%s\n" "$SOURCE_LINE" >> "$HYPR_CONF_DIR/hyprland.conf"
+    echo "      Added '$SOURCE_LINE' -> $HYPR_CONF_DIR/hyprland.conf"
+  fi
+fi
+
+# Reload Hyprland rules immediately and stop any stale old sky-crash background server
+command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
+pkill -x sky-crash >/dev/null 2>&1 || true
+
 echo ""
 echo "=== Install Complete ==="
+echo "HyDE / Hyprland overlay rules loaded and active."
 echo "Open your app launcher and search 'Sky Crash' (no terminal needed!)."
-echo "Hyprland tip: add this one line to ~/.config/hypr/hyprland.conf:"
-echo "  source = ~/.config/hypr/sky-crash.conf"
-echo ""
-echo "Future updates: click 'Update App' inside Sky Crash — downloads the prebuilt AppImage in seconds!"
+echo "Future updates: click 'Update App' inside Sky Crash — downloads the prebuilt release in seconds!"

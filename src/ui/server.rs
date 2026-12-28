@@ -40,9 +40,9 @@ const INDEX_HTML: &str = include_str!("index.html");
 const HUD_HTML: &str = include_str!("hud.html");
 
 const HUD_WIDTH: i32 = 580;
-const HUD_HEIGHT_COMPACT: i32 = 76;
+const HUD_HEIGHT_COMPACT: i32 = 64;
 const HUD_HEIGHT_EXPANDED: i32 = 490;
-const HUD_TOP_MARGIN: i32 = 14;
+const HUD_TOP_MARGIN: i32 = 12;
 
 #[derive(Clone)]
 struct UiState {
@@ -168,25 +168,32 @@ pub async fn configure_hud_overlay(expanded: bool, wait_for_map: bool) {
         let title_re = r"^(.*Sky Crash HUD.*)$";
 
         let batch_rules = [
-            // Modern Hyprland v0.53+ unified `windowrule` syntax
-            format!("keyword windowrule float 1, match:class {cls_re}"),
-            format!("keyword windowrule pin 1, match:class {cls_re}"),
-            format!("keyword windowrule size {HUD_WIDTH} {h}, match:class {cls_re}"),
-            format!("keyword windowrule move {tx} {ty}, match:class {cls_re}"),
-            format!("keyword windowrule float 1, match:title {title_re}"),
-            format!("keyword windowrule pin 1, match:title {title_re}"),
-            format!("keyword windowrule size {HUD_WIDTH} {h}, match:title {title_re}"),
-            format!("keyword windowrule move {tx} {ty}, match:title {title_re}"),
+            // Modern Hyprland v0.53–0.57+ unified `windowrule` syntax (zero border, zero shadow, floating, pinned)
+            format!("keyword windowrule float on, match:class:{cls_re}"),
+            format!("keyword windowrule pin on, match:class:{cls_re}"),
+            format!("keyword windowrule border_size 0, match:class:{cls_re}"),
+            format!("keyword windowrule no_shadow on, match:class:{cls_re}"),
+            format!("keyword windowrule no_blur on, match:class:{cls_re}"),
+            format!("keyword windowrule rounding 14, match:class:{cls_re}"),
+            format!("keyword windowrule no_anim on, match:class:{cls_re}"),
+            format!("keyword windowrule size {HUD_WIDTH} {h}, match:class:{cls_re}"),
+            format!("keyword windowrule move {tx} {ty}, match:class:{cls_re}"),
+            format!("keyword windowrule float on, match:title:{title_re}"),
+            format!("keyword windowrule pin on, match:title:{title_re}"),
+            format!("keyword windowrule border_size 0, match:title:{title_re}"),
+            format!("keyword windowrule no_shadow on, match:title:{title_re}"),
+            format!("keyword windowrule no_blur on, match:title:{title_re}"),
+            format!("keyword windowrule rounding 14, match:title:{title_re}"),
+            format!("keyword windowrule size {HUD_WIDTH} {h}, match:title:{title_re}"),
+            format!("keyword windowrule move {tx} {ty}, match:title:{title_re}"),
             // Legacy Hyprland <0.53 `windowrulev2` syntax
             format!("keyword windowrulev2 float, class:{cls_re}"),
             format!("keyword windowrulev2 pin, class:{cls_re}"),
             format!("keyword windowrulev2 noborder, class:{cls_re}"),
+            format!("keyword windowrulev2 noshadow, class:{cls_re}"),
+            format!("keyword windowrulev2 rounding 14, class:{cls_re}"),
             format!("keyword windowrulev2 size {HUD_WIDTH} {h}, class:{cls_re}"),
             format!("keyword windowrulev2 move {tx} {ty}, class:{cls_re}"),
-            format!("keyword windowrulev2 float, title:{title_re}"),
-            format!("keyword windowrulev2 pin, title:{title_re}"),
-            format!("keyword windowrulev2 size {HUD_WIDTH} {h}, title:{title_re}"),
-            format!("keyword windowrulev2 move {tx} {ty}, title:{title_re}"),
         ]
         .join(" ; ");
 
@@ -314,14 +321,36 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
     let (target_x, target_y) = hyprland_target_pos(mon_id).await;
     let sel = format!("address:{addr}");
 
-    // Ensure floating first (Hyprland requires a window to be floating before `pin` succeeds)
+    // Ensure floating first (Hyprland requires a window to be floating before `pin` succeeds).
+    // `setfloating` is idempotent on modern Hyprland; fall back to `togglefloating` only if not floating.
     if !is_floating {
         let _ = Command::new("hyprctl")
-            .args(["dispatch", "togglefloating", &sel])
+            .args([
+                "--batch",
+                &format!("dispatch setfloating {sel} ; dispatch togglefloating {sel}"),
+            ])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .await;
+        // Re-check floating state so `togglefloating` didn't flip it back if `setfloating` succeeded
+        if let Ok(re_out) = Command::new("hyprctl").args(["-j", "clients"]).output().await {
+            if let Ok(re_clients) = serde_json::from_slice::<Vec<Value>>(&re_out.stdout) {
+                if let Some(w) = re_clients
+                    .iter()
+                    .find(|c| c.get("address").and_then(|v| v.as_str()) == Some(addr))
+                {
+                    if !w.get("floating").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        let _ = Command::new("hyprctl")
+                            .args(["dispatch", "togglefloating", &sel])
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .await;
+                    }
+                }
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
@@ -329,6 +358,11 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
     if !is_pinned {
         batch.push(format!("dispatch pin {sel}"));
     }
+    // Strip HyDE window borders, drop shadows, and lock pill rounding directly on the window
+    batch.push(format!("dispatch setprop {sel} border_size 0"));
+    batch.push(format!("dispatch setprop {sel} noborder 1"));
+    batch.push(format!("dispatch setprop {sel} noshadow 1"));
+    batch.push(format!("dispatch setprop {sel} rounding 14"));
     batch.push(format!(
         "dispatch resizewindowpixel exact {HUD_WIDTH} {height},{sel}"
     ));
@@ -344,7 +378,7 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
         .status()
         .await;
     eprintln!(
-        "[sky-crash] locked Hyprland HUD {sel} -> float+pin {HUD_WIDTH}x{height} @ ({target_x},{target_y})"
+        "[sky-crash] locked Hyprland HUD {sel} -> borderless float+pin {HUD_WIDTH}x{height} @ ({target_x},{target_y})"
     );
     true
 }
@@ -392,12 +426,20 @@ async fn resolve_browser_command(
     } else {
         "sky-crash-ui"
     };
+    let ozone_arg = if std::env::var("WAYLAND_DISPLAY")
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
+        "--ozone-platform=wayland".to_string()
+    } else {
+        "--ozone-platform-hint=auto".to_string()
+    };
     let chromium_args = vec![
         format!("--app={url}"),
         format!("--window-size={width},{height}"),
         format!("--class={class_name}"),
         format!("--user-data-dir={profile_dir}"),
-        "--ozone-platform-hint=auto".to_string(),
+        ozone_arg,
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
     ];

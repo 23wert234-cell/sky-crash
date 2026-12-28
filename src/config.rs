@@ -78,9 +78,9 @@ pub struct Qwen4Config {
 impl Default for Qwen4Config {
     fn default() -> Self {
         Self {
-            base_url: "http://127.0.0.1:8002/v1".to_string(),
+            base_url: "http://192.168.4.148:8080/v1".to_string(),
             api_key: "local-qwen4".to_string(),
-            model: "sky-s2".to_string(),
+            model: "qwen4-35b-a3b-strata".to_string(),
             fast_reasoning_effort: "low".to_string(),
             smart_reasoning_effort: "high".to_string(),
             hard_recovery_effort: "xhigh".to_string(),
@@ -305,11 +305,13 @@ impl Default for SecurityConfig {
                 "127.0.0.1".to_string(),
                 "localhost".to_string(),
                 "192.168.4.137".to_string(),
+                "192.168.4.148".to_string(),
             ],
             policy: "confirm_high".to_string(),
             confirm_backend: "cli".to_string(),
             confirm_timeout_s: 30,
             allowed_apps: vec![
+                "helium".to_string(),
                 "firefox".to_string(),
                 "chromium".to_string(),
                 "code".to_string(),
@@ -322,6 +324,16 @@ impl Default for SecurityConfig {
             corner_abort: false,
         }
     }
+}
+
+fn is_private_lan_host(host: &str) -> bool {
+    if host == "localhost" || host == "::1" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    false
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -357,9 +369,9 @@ impl SkyCrashConfig {
         for (label, raw) in urls {
             let parsed = Url::parse(raw).with_context(|| format!("Invalid URL for {label}: {raw}"))?;
             let host = parsed.host_str().unwrap_or("").to_lowercase();
-            if !allowed.contains(&host) {
+            if !allowed.contains(&host) && !is_private_lan_host(&host) {
                 bail!(
-                    "Endpoint {label}={raw:?} uses disallowed host {host:?}. Allowed: {:?} (or set security.allow_remote_models = true)",
+                    "Endpoint {label}={raw:?} uses disallowed host {host:?}. Allowed: {:?} or private LAN IPs (or set security.allow_remote_models = true)",
                     self.security.allowed_model_hosts
                 );
             }
