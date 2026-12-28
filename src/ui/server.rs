@@ -1294,6 +1294,18 @@ fn trim_for_speech(text: &str, max_words: usize) -> String {
     }
 }
 
+/// Fire-and-forget short spoken phase cue (non-blocking & instantly cancellable by Stop/Mic).
+fn speak_cue_async(state: &UiState, cfg: &SkyCrashConfig, voice_enabled: bool, cue: &'static str) {
+    if !voice_enabled || !cfg.audio.tts.enabled {
+        return;
+    }
+    let st = state.clone();
+    let cfg_c = cfg.clone();
+    tokio::spawn(async move {
+        speak_reply_if_enabled(&st, &cfg_c, true, cue).await;
+    });
+}
+
 async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_enabled: bool, text: &str) {
     if !voice_enabled || !cfg.audio.tts.enabled || text.trim().is_empty() {
         return;
@@ -1454,6 +1466,7 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         let mut screen_ctx = None;
         let mut screenshot_uri = None;
         if asks_about_screen(&req.goal) || req.vision {
+            speak_cue_async(&state, &cfg, req.voice, "Checking your screen.");
             if let Ok(comp) = create_compositor_adapter(&cfg) {
                 if let Ok(win) = comp.get_active_window().await {
                     let ext = AtsPiExtractor::new(cfg.perception.clone());
@@ -1485,6 +1498,9 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             }
         }
         push_log(&state, "INFO", "QWEN4", "Routed to fast conversational chat mode").await;
+        if !(asks_about_screen(&req.goal) || req.vision) {
+            speak_cue_async(&state, &cfg, req.voice, "Let me check.");
+        }
         match qwen4
             .chat_reply(&req.goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
             .await
@@ -1527,6 +1543,12 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             }
         }
         return;
+    }
+
+    if req.plan_first {
+        speak_cue_async(&state, &cfg, req.voice, "One moment, planning that.");
+    } else {
+        speak_cue_async(&state, &cfg, req.voice, "Working on it.");
     }
 
     if !cfg.actuation.resolved_ydotool_socket().exists() {
