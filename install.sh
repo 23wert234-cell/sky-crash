@@ -97,6 +97,10 @@ if [ ! -f "$CONFIG_DIR/config.toml" ]; then
   echo "      Created default config -> $CONFIG_DIR/config.toml"
 else
   echo "      Keeping existing config -> $CONFIG_DIR/config.toml"
+  # Gently upgrade untouched legacy placeholder values (never touches custom endpoints)
+  sed -i 's|base_url = "http://127.0.0.1:8002/v1"|base_url = "http://192.168.4.148:8080/v1"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|model = "sky-s2"|model = "qwen4-35b-a3b-strata"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|vad_rms_threshold = 450|vad_rms_threshold = 220|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
 fi
 
 # 3. Install carbon-fiber SVG app icon

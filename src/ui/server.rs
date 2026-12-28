@@ -619,6 +619,8 @@ pub async fn serve_ui(
         // Dispatch commands from the native Wayland HUD thread into async Sky Crash runtime
         let cmd_state = state.clone();
         let cmd_console_url = console_url.clone();
+        let active_mic_stop: Arc<Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>> =
+            Arc::new(Mutex::new(None));
         tokio::spawn(async move {
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
@@ -634,18 +636,34 @@ pub async fn serve_ui(
                                     goal,
                                     plan_first: false,
                                     vision,
-                                    voice: false,
+                                    voice: true,
                                     allow_destructive: false,
                                 },
                             )
                             .await;
                         });
                     }
+                    HudCommand::StopListening => {
+                        if let Some(flag) = active_mic_stop.lock().await.take() {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
                     HudCommand::ListenVoice { vision } => {
+                        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        *active_mic_stop.lock().await = Some(Arc::clone(&stop_flag));
                         let st = cmd_state.clone();
+                        let mic_slot = Arc::clone(&active_mic_stop);
                         tokio::spawn(async move {
                             let _ = st.events_tx.send(json!({"type": "listening"}).to_string());
                             let cfg_snap = st.cfg.read().await.clone();
+                            let level_tx = st.events_tx.clone();
+                            let on_level: Box<dyn FnMut(f64, bool) + Send> =
+                                Box::new(move |rms, speaking| {
+                                    let _ = level_tx.send(
+                                        json!({"type": "mic_level", "rms": rms, "speaking": speaking})
+                                            .to_string(),
+                                    );
+                                });
                             let transcript = match (
                                 CohereASRClient::new(cfg_snap.audio.asr.clone()),
                                 PokkaTTSClient::new(cfg_snap.audio.tts.clone()),
@@ -659,19 +677,29 @@ pub async fn serve_ui(
                                         cfg_snap.audio.asr.clone(),
                                         cfg_snap.audio.tts.clone(),
                                     );
-                                    match vc.listen_for_goal().await {
+                                    match vc
+                                        .listen_for_goal_with_hooks(Some(stop_flag), Some(on_level))
+                                        .await
+                                    {
                                         Ok(t) => t,
                                         Err(e) => {
                                             let _ = st.events_tx.send(
-                                                json!({"type": "error", "message": e.to_string()})
+                                                json!({"type": "error", "message": format!("Mic/ASR: {e}")})
                                                     .to_string(),
                                             );
                                             None
                                         }
                                     }
                                 }
-                                _ => None,
+                                _ => {
+                                    let _ = st.events_tx.send(
+                                        json!({"type": "error", "message": "Voice client init failed"})
+                                            .to_string(),
+                                    );
+                                    None
+                                }
                             };
+                            *mic_slot.lock().await = None;
                             if let Some(goal) = transcript.filter(|s| !s.trim().is_empty()) {
                                 let _ = st.events_tx.send(
                                     json!({"type": "transcript", "text": goal}).to_string(),
@@ -698,6 +726,9 @@ pub async fn serve_ui(
                         });
                     }
                     HudCommand::Stop => {
+                        if let Some(flag) = active_mic_stop.lock().await.take() {
+                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                         let _ = KillSwitch::trigger_stop_sentinel(None);
                         if let Some(tx) = cmd_state.pending_confirm.lock().await.take() {
                             let _ = tx.send((false, true));
@@ -1150,8 +1181,24 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         Arc::clone(&ks),
         cfg.clone(),
     ));
-    let Ok(d1) = D1OmniClient::new(cfg.models.d1_omni.clone()) else { return };
-    let Ok(qwen4) = Qwen4Client::new(cfg.models.qwen4.clone()) else { return };
+    let d1 = match D1OmniClient::new(cfg.models.d1_omni.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = state.events_tx.send(
+                json!({"type": "error", "message": format!("d1-omni init: {e}")}).to_string(),
+            );
+            return;
+        }
+    };
+    let qwen4 = match Qwen4Client::new(cfg.models.qwen4.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = state.events_tx.send(
+                json!({"type": "error", "message": format!("Qwen4 init: {e}")}).to_string(),
+            );
+            return;
+        }
+    };
 
     let mut sec = cfg.security.clone();
     sec.confirm_backend = "voice".to_string(); // routes through WebConfirmHook
@@ -1197,10 +1244,29 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                 })
                 .to_string(),
             );
-            if req.voice {
-                if let Ok(tts) = PokkaTTSClient::new(cfg.audio.tts.clone()) {
-                    let _ = tts.speak(&res.summary, None).await;
+            if req.voice && cfg.audio.tts.enabled && !res.summary.trim().is_empty() {
+                let _ = state
+                    .events_tx
+                    .send(json!({"type": "speaking", "text": res.summary}).to_string());
+                match PokkaTTSClient::new(cfg.audio.tts.clone()) {
+                    Ok(tts) => {
+                        if let Err(e) = tts.speak(&res.summary, None).await {
+                            let _ = state.events_tx.send(
+                                json!({"type": "error", "message": format!("Pokka TTS: {e}")})
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        let _ = state.events_tx.send(
+                            json!({"type": "error", "message": format!("Pokka TTS init: {e}")})
+                                .to_string(),
+                        );
+                    }
                 }
+                let _ = state
+                    .events_tx
+                    .send(json!({"type": "speaking_done"}).to_string());
             }
         }
         Err(e) => {

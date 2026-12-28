@@ -13,12 +13,12 @@ use fontdue::{Font, FontSettings};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc};
 
 pub const LAYER_HUD_WIDTH: u32 = 580;
 pub const LAYER_HUD_COMPACT_H: u32 = 64;
-pub const LAYER_HUD_DRAWER_H: u32 = 216;
+pub const LAYER_HUD_DRAWER_H: u32 = 228;
 pub const LAYER_HUD_CONFIRM_H: u32 = 158;
 pub const LAYER_HUD_TOP_MARGIN: i32 = 12;
 
@@ -27,6 +27,7 @@ pub const LAYER_HUD_TOP_MARGIN: i32 = 12;
 pub enum HudCommand {
     RunGoal { goal: String, vision: bool },
     ListenVoice { vision: bool },
+    StopListening,
     Stop,
     OpenConsole,
     Confirm { approved: bool, abort_run: bool },
@@ -36,6 +37,7 @@ pub enum HudCommand {
 enum HudVisualMode {
     Idle,
     Listening,
+    Speaking,
     RunningD1,
     RunningFast,
     RunningSmart,
@@ -62,9 +64,10 @@ enum HitZone {
 struct StepLine {
     badge: String,
     text: String,
-    latency_ms: u64,
+    latency_ms: Option<u64>,
     is_warn: bool,
     is_ok: bool,
+    is_purple: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +103,10 @@ const R_CONFIRM_STOP: Rect = Rect::new(472.0, 114.0, 94.0, 30.0);
 struct HudUiState {
     mode: HudVisualMode,
     input: String,
+    cursor: usize, // character index in `input`
+    selected_all: bool,
+    history: Vec<String>,
+    history_idx: Option<usize>,
     status: String,
     focused: bool,
     vision_on: bool,
@@ -109,9 +116,20 @@ struct HudUiState {
     hover: HitZone,
     pointer_x: f32,
     pointer_y: f32,
+    last_click_at: Option<Instant>,
+    // Modifiers (compositor + physical fallback)
     shift: bool,
     caps: bool,
     ctrl: bool,
+    phys_shift: bool,
+    phys_ctrl: bool,
+    // Client-side Wayland key repeat
+    repeat_rate: i32,
+    repeat_delay_ms: i32,
+    held_key: Option<(u32, Instant, Instant)>,
+    // Live microphone RMS level (0.0..1.0 normalized)
+    mic_level: f32,
+    mic_speech_active: bool,
     started_at: Instant,
     dirty: bool,
     should_quit: bool,
@@ -122,6 +140,10 @@ impl HudUiState {
         Self {
             mode: HudVisualMode::Idle,
             input: String::new(),
+            cursor: 0,
+            selected_all: false,
+            history: Vec::new(),
+            history_idx: None,
             status: format!("IDLE · d1-omni + {qwen_model}"),
             focused: false,
             vision_on: false,
@@ -131,13 +153,156 @@ impl HudUiState {
             hover: HitZone::None,
             pointer_x: -1.0,
             pointer_y: -1.0,
+            last_click_at: None,
             shift: false,
             caps: false,
             ctrl: false,
+            phys_shift: false,
+            phys_ctrl: false,
+            repeat_rate: 28,
+            repeat_delay_ms: 340,
+            held_key: None,
+            mic_level: 0.0,
+            mic_speech_active: false,
             started_at: Instant::now(),
             dirty: true,
             should_quit: false,
         }
+    }
+
+    fn shift_active(&self) -> bool {
+        self.shift || self.phys_shift
+    }
+
+    fn ctrl_active(&self) -> bool {
+        self.ctrl || self.phys_ctrl
+    }
+
+    fn char_len(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    fn byte_idx_of_char(&self, char_idx: usize) -> usize {
+        self.input
+            .char_indices()
+            .nth(char_idx)
+            .map(|(b, _)| b)
+            .unwrap_or(self.input.len())
+    }
+
+    fn clear_input(&mut self) {
+        self.input.clear();
+        self.cursor = 0;
+        self.selected_all = false;
+        self.history_idx = None;
+    }
+
+    fn insert_str(&mut self, s: &str) {
+        if self.selected_all {
+            self.input.clear();
+            self.cursor = 0;
+            self.selected_all = false;
+        }
+        let max_add = 220usize.saturating_sub(self.char_len());
+        if max_add == 0 {
+            return;
+        }
+        let clean: String = s
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(max_add)
+            .collect();
+        let added = clean.chars().count();
+        let b = self.byte_idx_of_char(self.cursor);
+        self.input.insert_str(b, &clean);
+        self.cursor += added;
+        self.history_idx = None;
+    }
+
+    fn backspace(&mut self) {
+        if self.selected_all {
+            self.clear_input();
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let end_b = self.byte_idx_of_char(self.cursor);
+        let start_b = self.byte_idx_of_char(self.cursor - 1);
+        self.input.drain(start_b..end_b);
+        self.cursor -= 1;
+        self.history_idx = None;
+    }
+
+    fn delete_forward(&mut self) {
+        if self.selected_all {
+            self.clear_input();
+            return;
+        }
+        if self.cursor >= self.char_len() {
+            return;
+        }
+        let start_b = self.byte_idx_of_char(self.cursor);
+        let end_b = self.byte_idx_of_char(self.cursor + 1);
+        self.input.drain(start_b..end_b);
+        self.history_idx = None;
+    }
+
+    fn delete_word_backward(&mut self) {
+        if self.selected_all {
+            self.clear_input();
+            return;
+        }
+        if self.cursor == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut new_c = self.cursor;
+        while new_c > 0 && chars[new_c - 1].is_whitespace() {
+            new_c -= 1;
+        }
+        while new_c > 0 && !chars[new_c - 1].is_whitespace() {
+            new_c -= 1;
+        }
+        let start_b = self.byte_idx_of_char(new_c);
+        let end_b = self.byte_idx_of_char(self.cursor);
+        self.input.drain(start_b..end_b);
+        self.cursor = new_c;
+        self.history_idx = None;
+    }
+
+    fn move_word_left(&mut self) {
+        self.selected_all = false;
+        let chars: Vec<char> = self.input.chars().collect();
+        let mut c = self.cursor;
+        while c > 0 && chars[c - 1].is_whitespace() {
+            c -= 1;
+        }
+        while c > 0 && !chars[c - 1].is_whitespace() {
+            c -= 1;
+        }
+        self.cursor = c;
+    }
+
+    fn move_word_right(&mut self) {
+        self.selected_all = false;
+        let chars: Vec<char> = self.input.chars().collect();
+        let len = chars.len();
+        let mut c = self.cursor;
+        while c < len && !chars[c].is_whitespace() {
+            c += 1;
+        }
+        while c < len && chars[c].is_whitespace() {
+            c += 1;
+        }
+        self.cursor = c;
+    }
+
+    fn push_step(&mut self, line: StepLine) {
+        if self.steps.len() >= 6 {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(line);
     }
 
     fn desired_height(&self) -> u32 {
@@ -154,10 +319,12 @@ impl HudUiState {
         matches!(
             self.mode,
             HudVisualMode::Listening
+                | HudVisualMode::Speaking
                 | HudVisualMode::RunningD1
                 | HudVisualMode::RunningFast
                 | HudVisualMode::RunningSmart
         ) || self.focused
+            || self.held_key.is_some()
     }
 
     fn hit_test(&self, x: f32, y: f32) -> HitZone {
@@ -201,30 +368,83 @@ impl HudUiState {
         match ty {
             "listening" => {
                 self.mode = HudVisualMode::Listening;
-                self.status = "LISTENING · Cohere ASR...".to_string();
+                self.mic_level = 0.0;
+                self.mic_speech_active = false;
+                self.status = "LISTENING · speak now (click Mic to finish)".to_string();
+                self.dirty = true;
+            }
+            "mic_level" => {
+                let rms = v.get("rms").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                let speaking = v.get("speaking").and_then(|b| b.as_bool()).unwrap_or(false);
+                // Normalize typical 16-bit PCM speech RMS (80..2500) to 0.0..1.0
+                self.mic_level = ((rms / 1800.0) as f32).clamp(0.0, 1.0);
+                self.mic_speech_active = speaking;
+                if self.mode == HudVisualMode::Listening {
+                    self.status = if speaking {
+                        "HEARING YOU · listening (click Mic to finish)".to_string()
+                    } else {
+                        format!("LISTENING · mic lvl {:.0} (speak now)", rms)
+                    };
+                }
                 self.dirty = true;
             }
             "transcript" => {
-                let text = v.get("text").and_then(|s| s.as_str()).unwrap_or("");
+                let text = v.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
+                self.mic_level = 0.0;
+                self.mic_speech_active = false;
                 if !text.is_empty() {
                     self.input = text.to_string();
-                    self.status = format!("HEARD · {text}");
+                    self.cursor = self.input.chars().count();
+                    self.drawer_open = true;
+                    self.status = format!("YOU · {}", truncate_chars(text, 48));
+                    self.push_step(StepLine {
+                        badge: "YOU".to_string(),
+                        text: truncate_chars(text, 58),
+                        latency_ms: None,
+                        is_warn: false,
+                        is_ok: true,
+                        is_purple: true,
+                    });
                 } else {
                     self.mode = HudVisualMode::Idle;
-                    self.status = "IDLE · no speech detected".to_string();
+                    self.status = "IDLE · no speech detected (try speaking closer)".to_string();
                 }
                 self.dirty = true;
+            }
+            "speaking" => {
+                let text = v.get("text").and_then(|s| s.as_str()).unwrap_or("").trim();
+                if !text.is_empty() {
+                    self.mode = HudVisualMode::Speaking;
+                    self.drawer_open = true;
+                    self.status = format!("SKY · {}", truncate_chars(text, 48));
+                    self.push_step(StepLine {
+                        badge: "SKY".to_string(),
+                        text: truncate_chars(text, 58),
+                        latency_ms: None,
+                        is_warn: false,
+                        is_ok: true,
+                        is_purple: true,
+                    });
+                    self.dirty = true;
+                }
+            }
+            "speaking_done" => {
+                if self.mode == HudVisualMode::Speaking {
+                    self.mode = HudVisualMode::Done;
+                    self.dirty = true;
+                }
             }
             "run_started" => {
                 let goal = v.get("goal").and_then(|s| s.as_str()).unwrap_or("");
                 self.mode = HudVisualMode::RunningD1;
                 self.confirm_summary = None;
                 self.drawer_open = true;
-                self.steps.clear();
                 self.status = format!("RUN · {}", truncate_chars(goal, 48));
                 // Yield keyboard focus while automation runs so ydotool types into target app!
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_NONE);
+                let _ = wl.commit_surface();
                 self.focused = false;
+                self.held_key = None;
                 self.dirty = true;
             }
             "step" => {
@@ -259,15 +479,13 @@ impl HudUiState {
                     }
                 };
                 self.status = format!("{badge} · {} ({lat}ms)", truncate_chars(action, 44));
-                if self.steps.len() >= 5 {
-                    self.steps.pop_front();
-                }
-                self.steps.push_back(StepLine {
+                self.push_step(StepLine {
                     badge: badge.to_string(),
                     text: truncate_chars(action, 56),
-                    latency_ms: lat,
+                    latency_ms: Some(lat),
                     is_warn,
                     is_ok: ok,
+                    is_purple: false,
                 });
                 self.dirty = true;
             }
@@ -281,6 +499,7 @@ impl HudUiState {
                 self.confirm_summary = Some(summary.clone());
                 self.status = format!("CONFIRM · {}", truncate_chars(&summary, 42));
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
+                let _ = wl.commit_surface();
                 self.dirty = true;
             }
             "run_finished" => {
@@ -297,6 +516,7 @@ impl HudUiState {
                     .unwrap_or("");
                 self.confirm_summary = None;
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
+                let _ = wl.commit_surface();
                 if status == "done" || status == "completed" {
                     self.mode = HudVisualMode::Done;
                     self.status = if msg.is_empty() {
@@ -306,19 +526,40 @@ impl HudUiState {
                     };
                 } else {
                     self.mode = HudVisualMode::Error;
+                    self.drawer_open = true;
                     self.status = format!(
                         "{} · {}",
                         status.to_uppercase(),
                         truncate_chars(msg, 42)
                     );
+                    if !msg.is_empty() {
+                        self.push_step(StepLine {
+                            badge: "ERR".to_string(),
+                            text: truncate_chars(msg, 58),
+                            latency_ms: None,
+                            is_warn: false,
+                            is_ok: false,
+                            is_purple: false,
+                        });
+                    }
                 }
                 self.dirty = true;
             }
             "error" => {
                 let msg = v.get("message").and_then(|s| s.as_str()).unwrap_or("error");
                 self.mode = HudVisualMode::Error;
+                self.drawer_open = true;
                 self.status = format!("ERR · {}", truncate_chars(msg, 46));
+                self.push_step(StepLine {
+                    badge: "ERR".to_string(),
+                    text: truncate_chars(msg, 58),
+                    latency_ms: None,
+                    is_warn: false,
+                    is_ok: false,
+                    is_purple: false,
+                });
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
+                let _ = wl.commit_surface();
                 self.dirty = true;
             }
             _ => {}
@@ -335,6 +576,10 @@ fn truncate_chars(s: &str, max: usize) -> String {
         out.push('…');
         out
     }
+}
+
+fn is_repeatable_key(kc: u32) -> bool {
+    matches!(kc, 14 | 105 | 106 | 111) || evdev_to_char(kc, false, false).is_some()
 }
 
 /// Try connecting to Wayland `zwlr_layer_shell_v1` and running the native hovering carbon-fiber HUD.
@@ -368,6 +613,17 @@ pub fn run_native_layer_hud(
             }
         }
 
+        // Process client-side Wayland key repeat
+        if let Some((kc, pressed_at, last_rep)) = state.held_key {
+            let delay = Duration::from_millis(state.repeat_delay_ms.max(150) as u64);
+            let interval = Duration::from_millis((1000 / state.repeat_rate.clamp(5, 60)) as u64);
+            let now = Instant::now();
+            if now.duration_since(pressed_at) >= delay && now.duration_since(last_rep) >= interval {
+                state.held_key = Some((kc, pressed_at, now));
+                handle_key(kc, &mut state, &mut wl, &cmd_tx);
+            }
+        }
+
         // Resize layer-shell surface if expanded/confirm state changed
         let target_h = state.desired_height();
         if wl.configured && wl.height != target_h {
@@ -384,7 +640,13 @@ pub fn run_native_layer_hud(
             state.dirty = false;
         }
 
-        let poll_ms = if state.is_animating() { 33 } else { 100 };
+        let poll_ms = if state.held_key.is_some() {
+            16
+        } else if state.is_animating() {
+            33
+        } else {
+            100
+        };
         let wl_events = wl.poll_events(poll_ms)?;
         for ev in wl_events {
             match ev {
@@ -428,7 +690,7 @@ pub fn run_native_layer_hud(
                     pressed: true,
                 } => {
                     let zone = state.hit_test(state.pointer_x, state.pointer_y);
-                    handle_click(zone, &mut state, &mut wl, &cmd_tx);
+                    handle_click(zone, &mut state, &mut wl, &cmd_tx, font.as_ref());
                 }
                 WaylandEvent::KeyboardEnter => {
                     state.focused = true;
@@ -436,6 +698,9 @@ pub fn run_native_layer_hud(
                 }
                 WaylandEvent::KeyboardLeave => {
                     state.focused = false;
+                    state.held_key = None;
+                    state.phys_shift = false;
+                    state.phys_ctrl = false;
                     state.dirty = true;
                 }
                 WaylandEvent::Modifiers {
@@ -448,11 +713,38 @@ pub fn run_native_layer_hud(
                     state.caps = caps;
                     state.ctrl = ctrl;
                 }
-                WaylandEvent::Key {
-                    keycode,
-                    pressed: true,
-                } => {
-                    handle_key(keycode, &mut state, &mut wl, &cmd_tx);
+                WaylandEvent::RepeatInfo { rate, delay } => {
+                    if rate > 0 {
+                        state.repeat_rate = rate;
+                    }
+                    if delay > 0 {
+                        state.repeat_delay_ms = delay;
+                    }
+                }
+                WaylandEvent::Key { keycode, pressed } => {
+                    // Track physical shift/ctrl keys as backup alongside wl_keyboard.modifiers
+                    match keycode {
+                        42 | 54 => {
+                            state.phys_shift = pressed;
+                            continue;
+                        }
+                        29 | 97 => {
+                            state.phys_ctrl = pressed;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if pressed {
+                        handle_key(keycode, &mut state, &mut wl, &cmd_tx);
+                        if is_repeatable_key(keycode) && !state.ctrl_active() {
+                            let now = Instant::now();
+                            state.held_key = Some((keycode, now, now));
+                        }
+                    } else if let Some((hk, _, _)) = state.held_key {
+                        if hk == keycode {
+                            state.held_key = None;
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -462,11 +754,38 @@ pub fn run_native_layer_hud(
     Ok(())
 }
 
+fn compute_visible_window(input: &str, cursor: usize) -> (String, usize) {
+    let chars: Vec<char> = input.chars().collect();
+    let max_vis = 38usize;
+    if chars.len() <= max_vis {
+        return (input.to_string(), cursor.min(chars.len()));
+    }
+    let start = if cursor > max_vis - 4 {
+        (cursor + 4).saturating_sub(max_vis).min(chars.len() - max_vis)
+    } else {
+        0
+    };
+    let end = (start + max_vis).min(chars.len());
+    let slice: String = chars[start..end].iter().collect();
+    (slice, cursor.saturating_sub(start))
+}
+
+fn measure_text_width(text: &str, px_size: f32, font: Option<&Font>) -> f32 {
+    if let Some(f) = font {
+        text.chars()
+            .map(|ch| f.metrics(ch, px_size).advance_width)
+            .sum()
+    } else {
+        text.chars().count() as f32 * 7.2
+    }
+}
+
 fn handle_click(
     zone: HitZone,
     state: &mut HudUiState,
     wl: &mut LayerShellClient,
     cmd_tx: &mpsc::UnboundedSender<HudCommand>,
+    font: Option<&Font>,
 ) {
     match zone {
         HitZone::Meter => {
@@ -475,15 +794,54 @@ fn handle_click(
         }
         HitZone::Input => {
             let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
+            let _ = wl.commit_surface();
             state.focused = true;
+            let now = Instant::now();
+            let is_double = state
+                .last_click_at
+                .map(|prev| now.duration_since(prev) < Duration::from_millis(320))
+                .unwrap_or(false);
+            state.last_click_at = Some(now);
+
+            if is_double && !state.input.is_empty() {
+                state.selected_all = true;
+                state.cursor = state.char_len();
+            } else {
+                state.selected_all = false;
+                // Place cursor at clicked horizontal offset inside visible input text
+                let click_dx = (state.pointer_x - (R_INPUT.x + 2.0)).max(0.0);
+                let (vis, _) = compute_visible_window(&state.input, state.cursor);
+                let vis_start = state.cursor.saturating_sub(
+                    compute_visible_window(&state.input, state.cursor).1,
+                );
+                let mut acc = 0.0f32;
+                let mut best_i = 0usize;
+                for (i, ch) in vis.chars().enumerate() {
+                    let w = measure_text_width(&ch.to_string(), 14.5, font);
+                    if click_dx < acc + w * 0.5 {
+                        best_i = i;
+                        break;
+                    }
+                    acc += w;
+                    best_i = i + 1;
+                }
+                state.cursor = (vis_start + best_i).min(state.char_len());
+            }
             state.dirty = true;
         }
         HitZone::Mic => {
-            state.mode = HudVisualMode::Listening;
-            state.status = "LISTENING · Cohere ASR...".to_string();
-            let _ = cmd_tx.send(HudCommand::ListenVoice {
-                vision: state.vision_on,
-            });
+            if state.mode == HudVisualMode::Listening {
+                // Second click stops recording immediately and transcribes!
+                state.status = "TRANSCRIBING · Cohere ASR...".to_string();
+                let _ = cmd_tx.send(HudCommand::StopListening);
+            } else {
+                state.mode = HudVisualMode::Listening;
+                state.mic_level = 0.0;
+                state.status = "LISTENING · speak now (click Mic to finish)".to_string();
+                let _ = cmd_tx.send(HudCommand::ListenVoice {
+                    vision: state.vision_on,
+                });
+            }
             state.dirty = true;
         }
         HitZone::Vision => {
@@ -498,8 +856,11 @@ fn handle_click(
         HitZone::Stop => {
             state.confirm_summary = None;
             state.mode = HudVisualMode::Idle;
+            state.mic_level = 0.0;
             state.status = "STOPPED · kill-switch sent".to_string();
             let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
+            let _ = wl.commit_surface();
+            let _ = cmd_tx.send(HudCommand::StopListening);
             let _ = cmd_tx.send(HudCommand::Stop);
             state.dirty = true;
         }
@@ -514,6 +875,7 @@ fn handle_click(
             state.mode = HudVisualMode::RunningD1;
             state.status = "APPROVED · resuming...".to_string();
             let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_NONE);
+            let _ = wl.commit_surface();
             let _ = cmd_tx.send(HudCommand::Confirm {
                 approved: true,
                 abort_run: false,
@@ -525,6 +887,7 @@ fn handle_click(
             state.mode = HudVisualMode::Idle;
             state.status = "ABORTED · action denied".to_string();
             let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
+            let _ = wl.commit_surface();
             let _ = cmd_tx.send(HudCommand::Confirm {
                 approved: false,
                 abort_run: true,
@@ -542,48 +905,72 @@ fn handle_key(
     cmd_tx: &mpsc::UnboundedSender<HudCommand>,
 ) {
     // Ctrl shortcuts
-    if state.ctrl {
+    if state.ctrl_active() {
         match keycode {
+            30 => {
+                // Ctrl+A: select all
+                if !state.input.is_empty() {
+                    state.selected_all = true;
+                    state.cursor = state.char_len();
+                    state.dirty = true;
+                }
+                return;
+            }
             22 => {
                 // Ctrl+U: clear line
-                state.input.clear();
+                state.clear_input();
                 state.dirty = true;
                 return;
             }
-            17 => {
-                // Ctrl+W: delete last word
-                let trimmed = state.input.trim_end();
-                if let Some(pos) = trimmed.rfind(' ') {
-                    state.input.truncate(pos + 1);
-                } else {
-                    state.input.clear();
-                }
+            14 | 17 => {
+                // Ctrl+Backspace / Ctrl+W: delete previous word
+                state.delete_word_backward();
+                state.dirty = true;
+                return;
+            }
+            105 => {
+                // Ctrl+Left: jump word left
+                state.move_word_left();
+                state.dirty = true;
+                return;
+            }
+            106 => {
+                // Ctrl+Right: jump word right
+                state.move_word_right();
                 state.dirty = true;
                 return;
             }
             47 => {
-                // Ctrl+V: paste from Wayland clipboard via wl-paste
+                // Ctrl+V: paste from Wayland clipboard via wl-paste at cursor
                 if let Ok(out) = std::process::Command::new("wl-paste")
                     .arg("--no-newline")
                     .output()
                 {
                     if out.status.success() {
                         let txt = String::from_utf8_lossy(&out.stdout);
-                        let clean: String = txt
-                            .chars()
-                            .filter(|c| !c.is_control() || *c == ' ')
-                            .take(200)
-                            .collect();
-                        state.input.push_str(&clean);
+                        state.insert_str(&txt);
                         state.dirty = true;
                     }
                 }
                 return;
             }
             46 => {
-                // Ctrl+C: stop or clear
-                let _ = cmd_tx.send(HudCommand::Stop);
-                state.input.clear();
+                // Ctrl+C: copy selected input via wl-copy, or stop running task
+                if state.selected_all && !state.input.is_empty() {
+                    if let Ok(mut child) = std::process::Command::new("wl-copy")
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                    {
+                        if let Some(mut stdin) = child.stdin.take() {
+                            use std::io::Write;
+                            let _ = stdin.write_all(state.input.as_bytes());
+                        }
+                    }
+                    state.selected_all = false;
+                } else {
+                    let _ = cmd_tx.send(HudCommand::Stop);
+                    state.clear_input();
+                }
                 state.dirty = true;
                 return;
             }
@@ -598,9 +985,11 @@ fn handle_key(
 
     match keycode {
         1 => {
-            // ESC: close drawer or clear input & yield focus cleanly across two commits
-            if !state.input.is_empty() {
-                state.input.clear();
+            // ESC: deselect -> clear input -> collapse drawer -> yield keyboard focus
+            if state.selected_all {
+                state.selected_all = false;
+            } else if !state.input.is_empty() {
+                state.clear_input();
             } else if state.drawer_open {
                 state.drawer_open = false;
             } else {
@@ -614,17 +1003,88 @@ fn handle_key(
         }
         14 => {
             // BACKSPACE
-            state.input.pop();
+            state.backspace();
             state.dirty = true;
+        }
+        111 => {
+            // DELETE
+            state.delete_forward();
+            state.dirty = true;
+        }
+        105 => {
+            // LEFT arrow
+            state.selected_all = false;
+            state.cursor = state.cursor.saturating_sub(1);
+            state.dirty = true;
+        }
+        106 => {
+            // RIGHT arrow
+            state.selected_all = false;
+            state.cursor = (state.cursor + 1).min(state.char_len());
+            state.dirty = true;
+        }
+        102 => {
+            // HOME
+            state.selected_all = false;
+            state.cursor = 0;
+            state.dirty = true;
+        }
+        107 => {
+            // END
+            state.selected_all = false;
+            state.cursor = state.char_len();
+            state.dirty = true;
+        }
+        103 => {
+            // UP arrow: previous command in history
+            if !state.history.is_empty() {
+                let next_idx = match state.history_idx {
+                    None => state.history.len() - 1,
+                    Some(i) => i.saturating_sub(1),
+                };
+                state.history_idx = Some(next_idx);
+                state.input = state.history[next_idx].clone();
+                state.cursor = state.char_len();
+                state.selected_all = false;
+                state.dirty = true;
+            }
+        }
+        108 => {
+            // DOWN arrow: next command in history
+            if let Some(i) = state.history_idx {
+                if i + 1 < state.history.len() {
+                    state.history_idx = Some(i + 1);
+                    state.input = state.history[i + 1].clone();
+                    state.cursor = state.char_len();
+                } else {
+                    state.clear_input();
+                }
+                state.selected_all = false;
+                state.dirty = true;
+            }
         }
         28 | 96 => {
             // ENTER / KPENTER
             let goal = state.input.trim().to_string();
             if !goal.is_empty() {
-                state.input.clear();
+                if state.history.last().map(|s| s.as_str()) != Some(goal.as_str()) {
+                    state.history.push(goal.clone());
+                    if state.history.len() > 30 {
+                        state.history.remove(0);
+                    }
+                }
+                state.clear_input();
                 state.mode = HudVisualMode::RunningD1;
                 state.drawer_open = true;
                 state.status = format!("RUN · {}", truncate_chars(&goal, 48));
+                state.push_step(StepLine {
+                    badge: "YOU".to_string(),
+                    text: truncate_chars(&goal, 58),
+                    latency_ms: None,
+                    is_warn: false,
+                    is_ok: true,
+                    is_purple: true,
+                });
                 let _ = cmd_tx.send(HudCommand::RunGoal {
                     goal,
                     vision: state.vision_on,
@@ -633,11 +1093,10 @@ fn handle_key(
             }
         }
         kc => {
-            if let Some(ch) = evdev_to_char(kc, state.shift, state.caps) {
-                if state.input.chars().count() < 180 {
-                    state.input.push(ch);
-                    state.dirty = true;
-                }
+            if let Some(ch) = evdev_to_char(kc, state.shift_active(), state.caps) {
+                let mut tmp = [0u8; 4];
+                state.insert_str(ch.encode_utf8(&mut tmp));
+                state.dirty = true;
             }
         }
     }
@@ -668,7 +1127,6 @@ struct Canvas<'a> {
 
 impl<'a> Canvas<'a> {
     fn new(pixels: &'a mut [u32], w: u32, h: u32, scale: f32) -> Self {
-        // Clear to 100% transparent ARGB8888 (0x00000000)
         pixels.fill(0);
         Self {
             pixels,
@@ -694,7 +1152,6 @@ impl<'a> Canvas<'a> {
         let dg = ((dst >> 8) & 0xFF) as f32;
         let db = (dst & 0xFF) as f32;
 
-        // Premultiplied Porter-Duff "over"
         let sr = c.0 as f32 * alpha;
         let sg = c.1 as f32 * alpha;
         let sb = c.2 as f32 * alpha;
@@ -708,10 +1165,8 @@ impl<'a> Canvas<'a> {
         self.pixels[idx] = (out_au << 24) | (out_r << 16) | (out_g << 8) | out_b;
     }
 
-    /// Woven 2x2 matte carbon-fiber twill color at physical pixel `(px, py)`.
     #[inline]
     fn carbon_texel(&self, px: i32, py: i32, y_frac: f32) -> Rgba {
-        // Scale weave period with buffer scale so twill grain stays crisp on HiDPI
         let cell = (3.0 * self.s).round().max(2.0) as i32;
         let cx = px.div_euclid(cell);
         let cy = py.div_euclid(cell);
@@ -719,14 +1174,12 @@ impl<'a> Canvas<'a> {
         let sub_x = px.rem_euclid(cell) as f32 / cell as f32;
         let sub_y = py.rem_euclid(cell) as f32 / cell as f32;
 
-        // Subtle directional fiber sheen inside each weave cell
         let weave = match phase {
             0 => 14.0 + 4.0 * (1.0 - sub_x),
             1 => 19.0 + 5.0 * (1.0 - sub_y),
             2 => 9.0 + 3.0 * sub_x,
             _ => 12.0 + 3.0 * sub_y,
         };
-        // Machined top-to-bottom subtle shading
         let shade = (1.0 - y_frac * 0.25) * weave;
         let v = shade.clamp(6.0, 28.0) as u8;
         Rgba::rgba(v, v, v.saturating_add(2), 248)
@@ -764,12 +1217,13 @@ impl<'a> Canvas<'a> {
                 let base = self.carbon_texel(x, y, yf);
                 self.blend_pixel(x, y, base, cov);
 
-                // Crisp top inner specular rim (machined edge catchlight)
-                if outside < -bw * 0.5 && (y as f32 - ry) < (bw + 1.2 * s) && (y as f32 - ry) >= bw * 0.6 {
+                if outside < -bw * 0.5
+                    && (y as f32 - ry) < (bw + 1.2 * s)
+                    && (y as f32 - ry) >= bw * 0.6
+                {
                     self.blend_pixel(x, y, Rgba::rgba(255, 255, 255, 20), cov);
                 }
 
-                // Crisp anti-aliased border ring
                 let inner_cov = (0.5 - (outside + bw)).clamp(0.0, 1.0);
                 let ring_cov = (cov - inner_cov).clamp(0.0, 1.0);
                 if ring_cov > 0.001 {
@@ -891,7 +1345,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draw anti-aliased text using `fontdue` (or fallback 5x7 crisp bitmap) and return logical advance width.
     fn draw_text(
         &mut self,
         text: &str,
@@ -920,7 +1373,12 @@ impl<'a> Canvas<'a> {
                     for col_i in 0..metrics.width {
                         let a = bitmap[row * metrics.width + col_i];
                         if a > 2 {
-                            self.blend_pixel(gx0 + col_i as i32, gy0 + row as i32, col, a as f32 / 255.0);
+                            self.blend_pixel(
+                                gx0 + col_i as i32,
+                                gy0 + row as i32,
+                                col,
+                                a as f32 / 255.0,
+                            );
                         }
                     }
                 }
@@ -928,7 +1386,13 @@ impl<'a> Canvas<'a> {
             }
             (pen_x / s) - x_logical
         } else {
-            self.draw_fallback_text(text, x_logical, baseline_y_logical - px_size_logical * 0.72, col, max_width_logical)
+            self.draw_fallback_text(
+                text,
+                x_logical,
+                baseline_y_logical - px_size_logical * 0.72,
+                col,
+                max_width_logical,
+            )
         }
     }
 
@@ -968,9 +1432,14 @@ fn render_hud(
 ) {
     let mut c = Canvas::new(pixels, pw, ph, scale);
 
+    // Subtle neon-purple micro-accent palette (strictly small details only; base stays matte black carbon)
+    const NEON_PURPLE: Rgba = Rgba::rgb(168, 85, 247);
+    const NEON_PURPLE_HI: Rgba = Rgba::rgb(192, 132, 252);
+
     // 1. Main Floating Matte Carbon-Fiber Pill (580 x 64)
     let pill_border = match st.mode {
         HudVisualMode::Listening => Rgba::rgb(34, 197, 94),
+        HudVisualMode::Speaking => NEON_PURPLE,
         HudVisualMode::RunningD1 => Rgba::rgb(212, 212, 216),
         HudVisualMode::RunningFast => Rgba::rgb(161, 161, 170),
         HudVisualMode::RunningSmart => Rgba::rgb(217, 119, 6),
@@ -978,14 +1447,19 @@ fn render_hud(
         HudVisualMode::Done => Rgba::rgb(34, 197, 94),
         HudVisualMode::Idle => {
             if st.focused {
-                Rgba::rgb(113, 113, 122)
+                NEON_PURPLE
             } else {
                 Rgba::rgb(63, 63, 70)
             }
         }
     };
     c.fill_carbon_panel(
-        Rect::new(0.5, 0.5, LAYER_HUD_WIDTH as f32 - 1.0, LAYER_HUD_COMPACT_H as f32 - 1.0),
+        Rect::new(
+            0.5,
+            0.5,
+            LAYER_HUD_WIDTH as f32 - 1.0,
+            LAYER_HUD_COMPACT_H as f32 - 1.0,
+        ),
         14.0,
         pill_border,
         1.25,
@@ -997,24 +1471,41 @@ fn render_hud(
     } else {
         Rgba::rgb(8, 8, 10)
     };
-    c.fill_round_rect(R_METER, 8.0, meter_bg, Some((Rgba::rgb(63, 63, 70), 1.0)));
+    let meter_rim = if st.hover == HitZone::Meter || st.mode == HudVisualMode::Speaking {
+        NEON_PURPLE
+    } else {
+        Rgba::rgb(63, 63, 70)
+    };
+    c.fill_round_rect(R_METER, 8.0, meter_bg, Some((meter_rim, 1.0)));
 
     let bar_col = match st.mode {
-        HudVisualMode::Listening => Rgba::rgb(34, 197, 94),
+        HudVisualMode::Listening => {
+            if st.mic_speech_active {
+                Rgba::rgb(74, 222, 128)
+            } else {
+                Rgba::rgb(34, 197, 94)
+            }
+        }
+        HudVisualMode::Speaking => NEON_PURPLE_HI,
         HudVisualMode::Confirming | HudVisualMode::Error => Rgba::rgb(239, 68, 68),
         HudVisualMode::RunningSmart => Rgba::rgb(245, 158, 11),
-        HudVisualMode::RunningD1 | HudVisualMode::RunningFast => Rgba::rgb(244, 244, 245),
+        HudVisualMode::RunningD1 | HudVisualMode::RunningFast => NEON_PURPLE_HI,
         _ => Rgba::rgb(161, 161, 170),
     };
     let active_meter = matches!(
         st.mode,
         HudVisualMode::Listening
+            | HudVisualMode::Speaking
             | HudVisualMode::RunningD1
             | HudVisualMode::RunningFast
             | HudVisualMode::RunningSmart
     );
     for (i, phase) in [0.0f32, 1.4, 2.8].iter().enumerate() {
-        let h = if active_meter {
+        let h = if st.mode == HudVisualMode::Listening {
+            // Drive bars directly from live PipeWire microphone RMS level!
+            let wave = 0.65 + 0.35 * (t * 9.0 + phase).sin();
+            (5.0 + st.mic_level * 18.0 * wave).clamp(5.0, 22.0)
+        } else if active_meter {
             6.0 + 13.0 * (0.5 + 0.5 * (t * 8.0 + phase).sin())
         } else {
             [8.0, 14.0, 10.0][i]
@@ -1024,12 +1515,12 @@ fn render_hud(
         c.fill_round_rect(Rect::new(bx, by, 3.2, h), 1.5, bar_col, None);
     }
 
-    // 3. Center Input Field + Telemetry Status
+    // 3. Center Input Field + Selection + Caret + Telemetry Status
     if st.input.is_empty() {
         let prompt = if st.focused {
             "Type command & press Enter..."
         } else {
-            "Ask Sky Crash or press mic..."
+            "Ask Sky Crash or press Mic..."
         };
         c.draw_text(
             prompt,
@@ -1040,36 +1531,41 @@ fn render_hud(
             R_INPUT.w - 6.0,
             font,
         );
-        if st.focused && ((t * 2.0) as i32 % 2 == 0) {
+        if st.focused && ((t * 2.2) as i32 % 2 == 0) {
             c.fill_round_rect(
-                Rect::new(R_INPUT.x + 2.0, 15.0, 1.6, 17.0),
+                Rect::new(R_INPUT.x + 2.0, 15.0, 1.8, 17.0),
                 0.5,
-                Rgba::rgb(244, 244, 245),
+                NEON_PURPLE_HI,
                 None,
             );
         }
     } else {
-        // Show trailing characters if input exceeds visible box width
-        let display = if st.input.chars().count() > 42 {
-            let skip = st.input.chars().count() - 42;
-            st.input.chars().skip(skip).collect::<String>()
-        } else {
-            st.input.clone()
-        };
-        let adv = c.draw_text(
-            &display,
+        let (vis, rel_cursor) = compute_visible_window(&st.input, st.cursor);
+        let vis_w = measure_text_width(&vis, 14.5, font).min(R_INPUT.w - 8.0);
+        if st.selected_all {
+            c.fill_round_rect(
+                Rect::new(R_INPUT.x, 13.0, vis_w + 6.0, 21.0),
+                4.0,
+                Rgba::rgba(168, 85, 247, 75),
+                None,
+            );
+        }
+        c.draw_text(
+            &vis,
             R_INPUT.x + 2.0,
             29.0,
             14.5,
             Rgba::rgb(244, 244, 245),
-            R_INPUT.w - 10.0,
+            R_INPUT.w - 8.0,
             font,
         );
-        if st.focused && ((t * 2.0) as i32 % 2 == 0) {
+        if st.focused && !st.selected_all && ((t * 2.2) as i32 % 2 == 0) {
+            let prefix: String = vis.chars().take(rel_cursor).collect();
+            let caret_dx = measure_text_width(&prefix, 14.5, font).min(R_INPUT.w - 8.0);
             c.fill_round_rect(
-                Rect::new(R_INPUT.x + 4.0 + adv, 15.0, 1.6, 17.0),
+                Rect::new(R_INPUT.x + 2.0 + caret_dx, 15.0, 1.8, 17.0),
                 0.5,
-                Rgba::rgb(244, 244, 245),
+                NEON_PURPLE_HI,
                 None,
             );
         }
@@ -1077,6 +1573,7 @@ fn render_hud(
 
     let status_col = match st.mode {
         HudVisualMode::Listening | HudVisualMode::Done => Rgba::rgb(74, 222, 128),
+        HudVisualMode::Speaking => NEON_PURPLE_HI,
         HudVisualMode::RunningSmart => Rgba::rgb(251, 191, 36),
         HudVisualMode::Confirming | HudVisualMode::Error => Rgba::rgb(248, 113, 113),
         _ => Rgba::rgb(139, 139, 148),
@@ -1097,14 +1594,14 @@ fn render_hud(
     let mic_fill = if mic_listening {
         Rgba::rgb(20, 83, 45)
     } else if st.hover == HitZone::Mic {
-        Rgba::rgb(38, 38, 44)
+        Rgba::rgb(34, 30, 42)
     } else {
         Rgba::rgb(22, 22, 26)
     };
     let mic_rim = if mic_listening {
         Rgba::rgb(34, 197, 94)
     } else if st.hover == HitZone::Mic {
-        Rgba::rgb(98, 98, 108)
+        NEON_PURPLE
     } else {
         Rgba::rgb(63, 63, 70)
     };
@@ -1113,23 +1610,21 @@ fn render_hud(
 
     // 4b. Vision Toggle Button
     let vis_fill = if st.vision_on {
-        Rgba::rgb(42, 42, 48)
+        Rgba::rgb(36, 30, 46)
     } else if st.hover == HitZone::Vision {
-        Rgba::rgb(38, 38, 44)
+        Rgba::rgb(34, 30, 42)
     } else {
         Rgba::rgb(22, 22, 26)
     };
-    let vis_rim = if st.vision_on {
-        Rgba::rgb(228, 228, 231)
-    } else if st.hover == HitZone::Vision {
-        Rgba::rgb(98, 98, 108)
+    let vis_rim = if st.vision_on || st.hover == HitZone::Vision {
+        NEON_PURPLE
     } else {
         Rgba::rgb(63, 63, 70)
     };
     c.fill_round_rect(R_VISION, 8.0, vis_fill, Some((vis_rim, 1.0)));
     draw_icon_eye(&mut c, R_VISION.x + 18.0, R_VISION.y + 18.0, Rgba::rgb(228, 228, 231));
     if st.vision_on {
-        c.fill_circle(R_VISION.x + 29.0, R_VISION.y + 7.0, 2.6, Rgba::rgb(34, 197, 94));
+        c.fill_circle(R_VISION.x + 29.0, R_VISION.y + 7.0, 2.6, NEON_PURPLE_HI);
     }
 
     // 4c. Stop Button (matte dark crimson anodized)
@@ -1157,12 +1652,12 @@ fn render_hud(
 
     // 4d. Console / Settings Button (sliders icon -> opens full 5-tab Carbon Console)
     let gear_fill = if st.hover == HitZone::Console {
-        Rgba::rgb(38, 38, 44)
+        Rgba::rgb(34, 30, 42)
     } else {
         Rgba::rgb(22, 22, 26)
     };
     let gear_rim = if st.hover == HitZone::Console {
-        Rgba::rgb(98, 98, 108)
+        NEON_PURPLE
     } else {
         Rgba::rgb(63, 63, 70)
     };
@@ -1171,14 +1666,14 @@ fn render_hud(
 
     // 4e. Subtle top-right close `×` micro-button
     let close_col = if st.hover == HitZone::Close {
-        Rgba::rgb(244, 244, 245)
+        NEON_PURPLE_HI
     } else {
         Rgba::rgb(82, 82, 91)
     };
     c.stroke_line(563.0, 10.0, 570.0, 17.0, 1.4, close_col);
     c.stroke_line(570.0, 10.0, 563.0, 17.0, 1.4, close_col);
 
-    // 5. Optional Expandable Confirm Card OR Live Telemetry Step Drawer (below 8px transparent gap!)
+    // 5. Optional Expandable Confirm Card OR Live Telemetry / Speech Drawer (below 8px transparent gap!)
     if let Some(ref summary) = st.confirm_summary {
         let card = Rect::new(0.5, 72.0, LAYER_HUD_WIDTH as f32 - 1.0, 85.0);
         c.fill_carbon_panel(card, 12.0, Rgba::rgb(220, 38, 38), 1.25);
@@ -1212,7 +1707,15 @@ fn render_hud(
             allow_bg,
             Some((Rgba::rgb(34, 197, 94), 1.0)),
         );
-        c.draw_text("ALLOW", R_CONFIRM_ALLOW.x + 24.0, R_CONFIRM_ALLOW.y + 19.5, 12.0, Rgba::rgb(255, 255, 255), 80.0, font);
+        c.draw_text(
+            "ALLOW",
+            R_CONFIRM_ALLOW.x + 24.0,
+            R_CONFIRM_ALLOW.y + 19.5,
+            12.0,
+            Rgba::rgb(255, 255, 255),
+            80.0,
+            font,
+        );
 
         let deny_bg = if st.hover == HitZone::ConfirmStop {
             Rgba::rgb(220, 38, 38)
@@ -1225,12 +1728,20 @@ fn render_hud(
             deny_bg,
             Some((Rgba::rgb(239, 68, 68), 1.0)),
         );
-        c.draw_text("STOP", R_CONFIRM_STOP.x + 28.0, R_CONFIRM_STOP.y + 19.5, 12.0, Rgba::rgb(255, 255, 255), 80.0, font);
+        c.draw_text(
+            "STOP",
+            R_CONFIRM_STOP.x + 28.0,
+            R_CONFIRM_STOP.y + 19.5,
+            12.0,
+            Rgba::rgb(255, 255, 255),
+            80.0,
+            font,
+        );
     } else if st.drawer_open && ph as f32 / scale >= 180.0 {
-        let card = Rect::new(0.5, 72.0, LAYER_HUD_WIDTH as f32 - 1.0, 143.0);
+        let card = Rect::new(0.5, 72.0, LAYER_HUD_WIDTH as f32 - 1.0, 155.0);
         c.fill_carbon_panel(card, 12.0, Rgba::rgb(52, 52, 60), 1.1);
         c.draw_text(
-            "LIVE TELEMETRY  (click left meter to collapse · sliders for Console)",
+            "LIVE SPEECH & TELEMETRY  (click left meter to collapse · sliders for Console)",
             14.0,
             90.0,
             10.0,
@@ -1241,9 +1752,9 @@ fn render_hud(
 
         if st.steps.is_empty() {
             c.draw_text(
-                "Ready. Type a command above or press Mic.",
+                "Ready. Type a command above or click Mic to speak.",
                 14.0,
-                122.0,
+                124.0,
                 12.5,
                 Rgba::rgb(139, 139, 148),
                 540.0,
@@ -1251,64 +1762,60 @@ fn render_hud(
             );
         } else {
             for (idx, step) in st.steps.iter().rev().take(4).enumerate() {
-                let row_y = 100.0 + idx as f32 * 26.0;
-                let badge_bg = if !step.is_ok {
-                    Rgba::rgb(127, 29, 29)
+                let row_y = 100.0 + idx as f32 * 28.0;
+                let (badge_bg, badge_fg) = if !step.is_ok {
+                    (Rgba::rgb(127, 29, 29), Rgba::rgb(254, 202, 202))
+                } else if step.is_purple {
+                    (Rgba::rgb(59, 20, 92), NEON_PURPLE_HI)
                 } else if step.is_warn {
-                    Rgba::rgb(120, 53, 15)
+                    (Rgba::rgb(120, 53, 15), Rgba::rgb(253, 230, 138))
                 } else {
-                    Rgba::rgb(39, 39, 42)
+                    (Rgba::rgb(39, 39, 42), Rgba::rgb(244, 244, 245))
                 };
-                c.fill_round_rect(Rect::new(14.0, row_y, 28.0, 18.0), 4.0, badge_bg, None);
-                c.draw_text(
-                    &step.badge,
-                    20.0,
-                    row_y + 13.0,
-                    10.0,
-                    Rgba::rgb(244, 244, 245),
-                    24.0,
-                    font,
-                );
+                c.fill_round_rect(Rect::new(14.0, row_y, 34.0, 19.0), 4.0, badge_bg, None);
+                c.draw_text(&step.badge, 19.0, row_y + 13.5, 9.5, badge_fg, 30.0, font);
                 c.draw_text(
                     &step.text,
-                    50.0,
-                    row_y + 13.5,
-                    11.5,
-                    Rgba::rgb(212, 212, 216),
-                    445.0,
-                    font,
-                );
-                let ms = format!("{}ms", step.latency_ms);
-                c.draw_text(
-                    &ms,
-                    512.0,
-                    row_y + 13.0,
-                    10.5,
-                    Rgba::rgb(113, 113, 122),
                     56.0,
+                    row_y + 14.0,
+                    11.5,
+                    if step.is_purple {
+                        Rgba::rgb(244, 244, 245)
+                    } else {
+                        Rgba::rgb(212, 212, 216)
+                    },
+                    440.0,
                     font,
                 );
+                if let Some(ms) = step.latency_ms {
+                    let ms_txt = format!("{ms}ms");
+                    c.draw_text(
+                        &ms_txt,
+                        512.0,
+                        row_y + 13.5,
+                        10.5,
+                        Rgba::rgb(113, 113, 122),
+                        56.0,
+                        font,
+                    );
+                }
             }
         }
     }
 }
 
 fn draw_icon_mic(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {
-    // Capsule
     c.fill_round_rect(Rect::new(cx - 3.0, cy - 8.5, 6.0, 10.5), 3.0, col, None);
-    // Cradle U-sides + bottom bar
     c.stroke_line(cx - 5.5, cy - 1.5, cx - 5.5, cy + 2.5, 1.5, col);
     c.stroke_line(cx + 5.5, cy - 1.5, cx + 5.5, cy + 2.5, 1.5, col);
     c.stroke_line(cx - 5.5, cy + 2.5, cx - 2.5, cy + 5.2, 1.5, col);
     c.stroke_line(cx + 5.5, cy + 2.5, cx + 2.5, cy + 5.2, 1.5, col);
     c.stroke_line(cx - 2.5, cy + 5.2, cx + 2.5, cy + 5.2, 1.5, col);
-    // Stem + stand
     c.stroke_line(cx, cy + 5.2, cx, cy + 8.5, 1.5, col);
     c.stroke_line(cx - 3.5, cy + 8.5, cx + 3.5, cy + 8.5, 1.5, col);
 }
 
 fn draw_icon_eye(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {
-    // Crisp geometric aperture / eye outline
     c.stroke_line(cx - 8.0, cy, cx - 3.5, cy - 4.8, 1.5, col);
     c.stroke_line(cx - 3.5, cy - 4.8, cx + 3.5, cy - 4.8, 1.5, col);
     c.stroke_line(cx + 3.5, cy - 4.8, cx + 8.0, cy, 1.5, col);
@@ -1319,7 +1826,6 @@ fn draw_icon_eye(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {
 }
 
 fn draw_icon_sliders(c: &mut Canvas, cx: f32, cy: f32, col: Rgba) {
-    // 3 horizontal hardware fader bars with knobs
     for (dy, kx) in [(-5.0f32, -2.5f32), (0.0, 3.0), (5.0, -1.0)] {
         c.stroke_line(cx - 7.5, cy + dy, cx + 7.5, cy + dy, 1.4, col);
         c.fill_circle(cx + kx, cy + dy, 2.3, col);
@@ -1347,7 +1853,6 @@ fn load_system_font() -> Option<Font> {
             }
         }
     }
-    // Shallow fallback scan of /usr/share/fonts
     if let Some(found) = find_any_ttf(PathBuf::from("/usr/share/fonts"), 3) {
         if let Ok(bytes) = std::fs::read(found) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
@@ -1445,7 +1950,14 @@ mod tests {
     #[test]
     fn renders_transparent_corners_and_opaque_carbon_pill() {
         let mut pixels = vec![0u32; (LAYER_HUD_WIDTH * LAYER_HUD_COMPACT_H) as usize];
-        let st = HudUiState::new("qwen4-35b-a3b-strata");
+        let mut st = HudUiState::new("qwen4-35b-a3b-strata");
+        st.insert_str("open firefox");
+        st.move_word_left();
+        st.insert_str("fast ");
+        assert_eq!(st.input, "open fast firefox");
+        st.delete_word_backward();
+        assert_eq!(st.input, "open firefox");
+
         render_hud(
             &mut pixels,
             LAYER_HUD_WIDTH,
@@ -1455,13 +1967,10 @@ mod tests {
             None,
             0.0,
         );
-        // Extreme top-left corner (0,0) must be 100% transparent outside the 14px rounded pill
         assert_eq!(pixels[0], 0);
-        // Center pixel inside carbon pill must be opaque dark carbon
         let mid = pixels[(32 * LAYER_HUD_WIDTH + 200) as usize];
         let alpha = (mid >> 24) & 0xFF;
         assert!(alpha > 200, "expected opaque carbon center, got alpha={alpha}");
-        // Hit zones match button coordinates
         assert_eq!(st.hit_test(410.0, 32.0), HitZone::Mic);
         assert_eq!(st.hit_test(452.0, 32.0), HitZone::Vision);
         assert_eq!(st.hit_test(494.0, 32.0), HitZone::Stop);

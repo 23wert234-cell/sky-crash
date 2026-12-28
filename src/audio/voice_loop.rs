@@ -1,12 +1,14 @@
 //! Hands-free VoiceController combining Cohere ASR (:8010), Pokka TTS (:8020), and d1-omni (:8030).
 
-use crate::audio::asr::{record_utterance_wav, CohereASRClient};
+use crate::audio::asr::{record_utterance_wav, record_utterance_wav_with_hooks, CohereASRClient};
 use crate::audio::tts::PokkaTTSClient;
 use crate::config::{AsrConfig, TtsConfig};
 use crate::models::d1_client::D1OmniClient;
 use crate::safety::confirm::VoiceConfirmHook;
 use anyhow::Result;
 use async_trait::async_trait;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use tracing::warn;
 
 #[derive(Debug, Clone)]
@@ -46,7 +48,17 @@ impl VoiceController {
 
     /// Listen via PipeWire, triage emergency stop with d1-omni, then transcribe goal via Cohere ASR.
     pub async fn listen_for_goal(&self) -> Result<Option<String>> {
-        let wav = record_utterance_wav(&self.asr_cfg, None).await?;
+        self.listen_for_goal_with_hooks(None, None).await
+    }
+
+    /// Listen with optional manual stop flag and live RMS level callback `(rms, speech_detected)`.
+    pub async fn listen_for_goal_with_hooks(
+        &self,
+        stop_signal: Option<Arc<AtomicBool>>,
+        on_level: Option<Box<dyn FnMut(f64, bool) + Send>>,
+    ) -> Result<Option<String>> {
+        let wav =
+            record_utterance_wav_with_hooks(&self.asr_cfg, None, stop_signal, on_level).await?;
         if wav.len() <= 44 {
             return Ok(None);
         }
@@ -56,7 +68,7 @@ impl VoiceController {
                 .get("is_stop")
                 .and_then(|a| a.noul)
                 .unwrap_or(0.0);
-            if is_stop >= 0.80 {
+            if is_stop >= 0.85 {
                 self.speak_status("Stopping.").await;
                 return Ok(None);
             }

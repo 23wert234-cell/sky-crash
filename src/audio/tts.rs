@@ -8,8 +8,80 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+
+/// If `bytes` begins with a RIFF/WAVE header, return `(pcm_data_offset, sample_rate, channels)`.
+pub fn parse_wav_header(bytes: &[u8]) -> Option<(usize, u32, u16)> {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut channels = 1u16;
+    let mut sample_rate = 24000u32;
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let sz = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        pos += 8;
+        if id == b"fmt " && pos + 16 <= bytes.len() {
+            channels = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+            sample_rate = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]);
+        } else if id == b"data" {
+            return Some((pos, sample_rate.max(8000), channels.max(1)));
+        }
+        pos = pos.saturating_add(sz + (sz & 1));
+    }
+    Some((44, sample_rate.max(8000), channels.max(1)))
+}
+
+fn spawn_raw_pcm_player(sample_rate: u32, channels: u16) -> Result<(tokio::process::Child, &'static str)> {
+    let rate = sample_rate.to_string();
+    let ch = channels.to_string();
+    // 1. PipeWire native (`pw-play --raw --format s16`)
+    if let Ok(c) = Command::new("pw-play")
+        .args(["--raw", "--rate", &rate, "--channels", &ch, "--format", "s16", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        return Ok((c, "pw-play"));
+    }
+    // 2. PipeWire PulseAudio compat (`paplay`)
+    if let Ok(c) = Command::new("paplay")
+        .args([
+            "--raw",
+            &format!("--rate={rate}"),
+            &format!("--channels={ch}"),
+            "--format=s16le",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        return Ok((c, "paplay"));
+    }
+    // 3. ALSA fallback (`aplay`)
+    let c = Command::new("aplay")
+        .args(["-q", "-f", "S16_LE", "-r", &rate, "-c", &ch, "-t", "raw", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("No audio player found (need pw-play, paplay, or aplay)")?;
+    Ok((c, "aplay"))
+}
 
 #[derive(Debug, Clone)]
 pub struct PokkaTTSClient {
@@ -114,59 +186,92 @@ impl PokkaTTSClient {
         Ok(resp.bytes().await?.to_vec())
     }
 
-    /// Stream 24 kHz mono PCM from Pokka directly into PipeWire (`pw-play`) or ALSA (`aplay`).
+    /// Stream 24 kHz mono PCM (or auto-stripped WAV) from Pokka directly into PipeWire (`pw-play`),
+    /// `paplay`, or `aplay`. Falls back automatically from `pcm` to `wav` if the endpoint rejects `pcm`.
     pub async fn speak(&self, text: &str, voice: Option<&str>) -> Result<()> {
         if !self.cfg.enabled || text.trim().is_empty() {
             return Ok(());
         }
         let url = format!("{}/audio/speech", self.base_v1());
-        let payload = json!({
-            "model": self.cfg.model,
-            "input": text,
-            "voice": voice.unwrap_or(&self.cfg.voice),
-            "response_format": "pcm",
-            "stream": self.cfg.stream
-        });
-        let resp = self
+        let chosen_voice = voice.unwrap_or(&self.cfg.voice);
+
+        let mut resp = self
             .http
             .post(&url)
-            .json(&payload)
+            .json(&json!({
+                "model": self.cfg.model,
+                "input": text,
+                "voice": chosen_voice,
+                "response_format": "pcm",
+                "stream": self.cfg.stream
+            }))
             .send()
             .await
             .context("Pokka TTS streaming request failed")?;
+
+        // Fallback to WAV if endpoint rejects raw PCM streaming
+        if !resp.status().is_success() {
+            let retry = self
+                .http
+                .post(&url)
+                .json(&json!({
+                    "model": self.cfg.model,
+                    "input": text,
+                    "voice": chosen_voice,
+                    "response_format": "wav",
+                    "stream": false
+                }))
+                .send()
+                .await
+                .context("Pokka TTS WAV fallback request failed")?;
+            resp = retry;
+        }
+
         if !resp.status().is_success() {
             let code = resp.status();
             let body = resp.text().await.unwrap_or_default();
             bail!("Pokka TTS stream failed ({code}): {body}");
         }
 
-        let rate = self.cfg.sample_rate.to_string();
-        let mut child = match Command::new("pw-play")
-            .args(["--raw", "--rate", &rate, "--channels", "1", "--format", "s16", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => Command::new("aplay")
-                .args(["-q", "-f", "S16_LE", "-r", &rate, "-c", "1", "-t", "raw", "-"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .context("Neither pw-play nor aplay is available for audio playback")?,
-        };
+        let mut stream = resp.bytes_stream();
+        // Sniff first >=44 bytes to detect whether server sent a RIFF/WAVE header or pure raw PCM
+        let mut head_buf: Vec<u8> = Vec::with_capacity(4096);
+        while head_buf.len() < 64 {
+            match stream.next().await {
+                Some(Ok(chunk)) => head_buf.extend_from_slice(&chunk),
+                Some(Err(e)) => return Err(e).context("Error reading initial Pokka TTS bytes"),
+                None => break,
+            }
+        }
+        if head_buf.is_empty() {
+            bail!("Pokka TTS returned 0 audio bytes");
+        }
+
+        let (start_offset, rate, channels) =
+            parse_wav_header(&head_buf).unwrap_or((0, self.cfg.sample_rate, 1));
+        let (mut child, player_name) = spawn_raw_pcm_player(rate, channels)?;
+        let mut stderr_pipe = child.stderr.take();
 
         if let Some(mut stdin) = child.stdin.take() {
-            let mut stream = resp.bytes_stream();
+            if start_offset < head_buf.len() {
+                stdin.write_all(&head_buf[start_offset..]).await?;
+            }
             while let Some(chunk) = stream.next().await {
                 let data = chunk.context("Error reading Pokka TTS audio stream")?;
-                stdin.write_all(&data).await?;
+                if stdin.write_all(&data).await.is_err() {
+                    break;
+                }
             }
             let _ = stdin.shutdown().await;
         }
-        let _ = child.wait().await;
+        let status = child.wait().await?;
+        if !status.success() {
+            let mut err_txt = String::new();
+            if let Some(mut se) = stderr_pipe {
+                let _ = se.read_to_string(&mut err_txt).await;
+            }
+            bail!("{player_name} exited with {status}: {}", err_txt.trim());
+        }
         Ok(())
     }
 }
@@ -174,8 +279,16 @@ impl PokkaTTSClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::asr::pcm16_to_wav;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn parses_wav_header_for_playback_sniffing() {
+        let wav = pcm16_to_wav(&[1u8, 2, 3, 4], 24000);
+        assert_eq!(parse_wav_header(&wav), Some((44, 24000, 1)));
+        assert_eq!(parse_wav_header(&[0u8; 64]), None);
+    }
 
     #[tokio::test]
     async fn tts_lists_voices_and_synthesizes() {

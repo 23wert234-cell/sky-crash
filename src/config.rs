@@ -124,7 +124,7 @@ impl Default for AsrConfig {
             model: "cohere-transcribe-2.0".to_string(),
             timeout_s: 15.0,
             sample_rate: 16000,
-            vad_rms_threshold: 450.0,
+            vad_rms_threshold: 220.0,
             silence_end_ms: 750,
             max_utterance_s: 25.0,
         }

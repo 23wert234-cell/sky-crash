@@ -1,11 +1,14 @@
-//! Cohere Transcribe 2.0 ASR client (`http://192.168.4.137:8010/v1`) and PipeWire RMS VAD capture.
+//! Cohere Transcribe 2.0 ASR client (`http://192.168.4.137:8010/v1`) and PipeWire raw-PCM VAD capture.
 
 use crate::config::AsrConfig;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -89,12 +92,25 @@ impl CohereASRClient {
             .text("response_format", "json")
             .part("file", file_part);
 
-        if let Ok(resp) = self.http.post(&primary_url).multipart(form).send().await {
-            if resp.status().is_success() {
+        let mut primary_err = None;
+        match self.http.post(&primary_url).multipart(form).send().await {
+            Ok(resp) if resp.status().is_success() => {
                 let v: Value = resp.json().await.context("Invalid ASR JSON response")?;
-                if let Some(text) = v.get("text").and_then(|s| s.as_str()) {
+                if let Some(text) = v
+                    .get("text")
+                    .or_else(|| v.get("transcript"))
+                    .and_then(|s| s.as_str())
+                {
                     return Ok(text.trim().to_string());
                 }
+            }
+            Ok(resp) => {
+                let code = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                primary_err = Some(format!("{primary_url} -> {code}: {body}"));
+            }
+            Err(e) => {
+                primary_err = Some(format!("{primary_url} -> {e}"));
             }
         }
 
@@ -107,11 +123,19 @@ impl CohereASRClient {
             .json(&json!({ "audio_b64": b64 }))
             .send()
             .await
-            .context("Cohere ASR fallback /transcribe failed")?;
+            .with_context(|| {
+                format!(
+                    "Cohere ASR failed (primary: {:?}, fallback: {fallback_url})",
+                    primary_err
+                )
+            })?;
         if !resp.status().is_success() {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            bail!("Cohere ASR failed ({code}): {text}");
+            bail!(
+                "Cohere ASR failed ({code}): {text} (primary: {:?})",
+                primary_err
+            );
         }
         let v: Value = resp
             .json()
@@ -128,62 +152,174 @@ impl CohereASRClient {
     }
 }
 
-/// Record a single utterance from PipeWire (`pw-record`) or ALSA (`arecord`) using RMS VAD.
-pub async fn record_utterance_wav(cfg: &AsrConfig, max_override_s: Option<f64>) -> Result<Vec<u8>> {
-    let rate = cfg.sample_rate.to_string();
-    let mut child = match Command::new("pw-record")
-        .args(["--rate", &rate, "--channels", "1", "--format", "s16", "-"])
+fn spawn_raw_mic_recorder(sample_rate: u32) -> Result<(tokio::process::Child, &'static str)> {
+    let rate = sample_rate.to_string();
+    // 1. PipeWire native (`pw-record --raw` is MANDATORY; without `--raw`, stdout is big-endian `.au`!)
+    if let Ok(c) = Command::new("pw-record")
+        .args(["--raw", "--rate", &rate, "--channels", "1", "--format", "s16", "-"])
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
     {
-        Ok(c) => c,
-        Err(_) => Command::new("arecord")
-            .args(["-q", "-f", "S16_LE", "-r", &rate, "-c", "1", "-t", "raw", "-"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Neither pw-record nor arecord is available for microphone capture")?,
-    };
+        return Ok((c, "pw-record"));
+    }
+    // 2. PipeWire PulseAudio compatibility (`parec`)
+    if let Ok(c) = Command::new("parec")
+        .args([
+            "--raw",
+            &format!("--rate={rate}"),
+            "--channels=1",
+            "--format=s16le",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        return Ok((c, "parec"));
+    }
+    // 3. ALSA fallback (`arecord`)
+    let c = Command::new("arecord")
+        .args(["-q", "-f", "S16_LE", "-r", &rate, "-c", "1", "-t", "raw", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("No microphone recorder found (need pw-record, parec, or arecord)")?;
+    Ok((c, "arecord"))
+}
 
+/// Record a single utterance from PipeWire (`pw-record --raw`), `parec`, or `arecord` using
+/// adaptive-floor RMS VAD + 300ms pre-roll buffer + optional manual stop & live RMS callbacks.
+pub async fn record_utterance_wav(cfg: &AsrConfig, max_override_s: Option<f64>) -> Result<Vec<u8>> {
+    record_utterance_wav_with_hooks(cfg, max_override_s, None, None).await
+}
+
+pub async fn record_utterance_wav_with_hooks(
+    cfg: &AsrConfig,
+    max_override_s: Option<f64>,
+    stop_signal: Option<Arc<AtomicBool>>,
+    mut on_level: Option<Box<dyn FnMut(f64, bool) + Send>>,
+) -> Result<Vec<u8>> {
+    let (mut child, rec_name) = spawn_raw_mic_recorder(cfg.sample_rate)?;
     let mut stdout = child
         .stdout
         .take()
         .context("Failed to open audio recorder stdout")?;
+    let mut stderr_pipe = child.stderr.take();
 
     let max_s = max_override_s.unwrap_or(cfg.max_utterance_s).min(25.0);
+    let silence_ms = cfg.silence_end_ms.clamp(450, 2000);
+    let max_wait_for_speech_s = max_s.min(8.0);
     let started = Instant::now();
     let mut speech_started = false;
     let mut last_voice = Instant::now();
     let mut pcm = Vec::new();
+    let mut pre_roll: VecDeque<Vec<u8>> = VecDeque::with_capacity(8);
+    let mut all_captured = Vec::new();
     let mut buf = [0u8; 1600]; // 50ms at 16kHz s16 mono
 
+    // Adaptive ambient noise calibration over first 4 frames (~200ms)
+    let mut cal_frames = 0u32;
+    let mut cal_sum = 0.0f64;
+    let mut dynamic_threshold = cfg.vad_rms_threshold.clamp(120.0, 380.0);
+    let mut total_bytes_read = 0usize;
+    let mut last_level_emit = Instant::now();
+    let mut manually_stopped = false;
+
     loop {
-        if started.elapsed().as_secs_f64() >= max_s {
+        if let Some(ref flag) = stop_signal {
+            if flag.load(Ordering::Relaxed) {
+                manually_stopped = true;
+                break;
+            }
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        if elapsed >= max_s {
             break;
         }
-        let n = tokio::time::timeout(Duration::from_millis(250), stdout.read(&mut buf))
-            .await
-            .unwrap_or(Ok(0))
-            .unwrap_or(0);
+        if !speech_started && elapsed >= max_wait_for_speech_s {
+            break;
+        }
+
+        let n = match tokio::time::timeout(Duration::from_millis(250), stdout.read(&mut buf)).await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) => 0,
+            Err(_) => continue,
+        };
         if n == 0 {
             break;
         }
+        total_bytes_read += n;
         let chunk = &buf[..n];
         let rms = compute_rms_pcm16(chunk);
-        if rms >= cfg.vad_rms_threshold {
-            speech_started = true;
+
+        if cal_frames < 4 {
+            cal_frames += 1;
+            cal_sum += rms;
+            if cal_frames == 4 {
+                let ambient = cal_sum / 4.0;
+                // Trigger cleanly above ambient noise, capped so quiet mics still work!
+                let adaptive = (ambient * 2.4 + 45.0).clamp(110.0, 420.0);
+                dynamic_threshold = adaptive.min(cfg.vad_rms_threshold.max(160.0));
+            }
+        }
+
+        if rms >= dynamic_threshold {
+            if !speech_started {
+                speech_started = true;
+                for prev in pre_roll.drain(..) {
+                    pcm.extend_from_slice(&prev);
+                }
+            }
             last_voice = Instant::now();
         }
+
         if speech_started {
             pcm.extend_from_slice(chunk);
-            if last_voice.elapsed().as_millis() as u64 >= cfg.silence_end_ms {
+            if last_voice.elapsed().as_millis() as u64 >= silence_ms && pcm.len() >= 6400 {
                 break;
+            }
+        } else {
+            if pre_roll.len() >= 6 {
+                pre_roll.pop_front();
+            }
+            pre_roll.push_back(chunk.to_vec());
+            // Keep rolling backup in case user clicks Mic again to stop manually with quiet voice
+            if all_captured.len() < 16000 * 2 * 10 {
+                all_captured.extend_from_slice(chunk);
+            }
+        }
+
+        if let Some(ref mut cb) = on_level {
+            if last_level_emit.elapsed() >= Duration::from_millis(55) {
+                last_level_emit = Instant::now();
+                cb(rms, speech_started);
             }
         }
     }
 
     let _ = child.kill().await;
+    let _ = child.wait().await;
+
+    if total_bytes_read == 0 {
+        let mut err_txt = String::new();
+        if let Some(mut se) = stderr_pipe {
+            let _ = tokio::time::timeout(Duration::from_millis(120), se.read_to_string(&mut err_txt))
+                .await;
+        }
+        let detail = err_txt.trim();
+        if detail.is_empty() {
+            bail!("{rec_name} produced 0 bytes — check default microphone in PipeWire (wpctl status)");
+        } else {
+            bail!("{rec_name} failed: {detail}");
+        }
+    }
+
+    // If user clicked Mic again to stop manually and spoke softly below threshold, still transcribe!
+    if pcm.is_empty() && manually_stopped && all_captured.len() >= 6400 {
+        pcm = all_captured;
+    }
+
     Ok(pcm16_to_wav(&pcm, cfg.sample_rate))
 }
 

@@ -474,21 +474,21 @@ async function saveConfig() {
   document.getElementById('cfgMsg').textContent = res.ok
     ? `Saved & hot-reloaded to ${res.saved_to}`
     : `Error: ${res.error}`;
-  if (res.ok) async function runSelfUpdate() {
+  if (res.ok) refreshHealth();
+}
+
+async function runSelfUpdate() {
   const btn = document.getElementById('updateBtn');
   btn.disabled = true; btn.textContent = 'Updating...';
-  addEventCard('sys', 'UPDATER', 'Fetching origin/main and building release binary...', '');
+  addEventCard('sys', 'UPDATER', 'Checking GitHub Release / updating binary...', '');
   try {
     const d = await (await fetch('/api/update', { method: 'POST' })).json();
     addEventCard('sys', d.updated ? 'UPDATED' : 'UP TO DATE', d.message || d.error || 'Done', '');
   } catch (e) {
     addEventCard('sys', 'UPDATE ERR', String(e), '');
   } finally {
-    btn.disabled = false; btn.textContent = 'Check / Update';
+    btn.disabled = false; btn.textContent = 'Update App';
   }
-}
-
-refreshHealth();
 }
 
 async function dumpUI() {

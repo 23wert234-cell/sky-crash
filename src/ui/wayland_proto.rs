@@ -46,6 +46,7 @@ pub enum WaylandEvent {
     KeyboardLeave,
     Key { keycode: u32, pressed: bool },
     Modifiers { shift: bool, caps: bool, ctrl: bool, alt: bool },
+    RepeatInfo { rate: i32, delay: i32 },
     BufferRelease { buffer_id: u32 },
 }
 
@@ -797,6 +798,11 @@ impl LayerShellClient {
                             alt: (active & 0x08) != 0,
                         });
                     }
+                    5 => {
+                        if let (Some(rate), Some(delay)) = (r.i32(), r.i32()) {
+                            events.push(WaylandEvent::RepeatInfo { rate, delay });
+                        }
+                    }
                     _ => {}
                 }
             } else if opcode == 0 {
@@ -964,6 +970,22 @@ pub fn evdev_to_char(keycode: u32, shift: bool, caps: bool) -> Option<char> {
         52 => ('.', '>'),
         53 => ('/', '?'),
         57 => (' ', ' '),
+        // Numpad keys
+        55 => ('*', '*'),
+        71 => ('7', '7'),
+        72 => ('8', '8'),
+        73 => ('9', '9'),
+        74 => ('-', '-'),
+        75 => ('4', '4'),
+        76 => ('5', '5'),
+        77 => ('6', '6'),
+        78 => ('+', '+'),
+        79 => ('1', '1'),
+        80 => ('2', '2'),
+        81 => ('3', '3'),
+        82 => ('0', '0'),
+        83 => ('.', '.'),
+        98 => ('/', '/'),
         _ => return None,
     };
     Some(if shift { sym.1 } else { sym.0 })
