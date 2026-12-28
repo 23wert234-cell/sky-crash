@@ -7,6 +7,8 @@ use reqwest::multipart::{Form, Part};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
@@ -92,8 +94,9 @@ pub struct PokkaTTSClient {
 impl PokkaTTSClient {
     pub fn new(cfg: TtsConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
+            .connect_timeout(Duration::from_secs(4))
             .read_timeout(Duration::from_secs_f64(cfg.timeout_s.max(20.0)))
+            .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for Pokka TTS")?;
         Ok(Self { http, cfg })
@@ -192,7 +195,21 @@ impl PokkaTTSClient {
     /// real-time audio playback never causes HTTP backpressure, and falls back to non-streaming WAV
     /// automatically if the server rejects or drops chunked streaming.
     pub async fn speak(&self, text: &str, voice: Option<&str>) -> Result<()> {
+        self.speak_cancellable(text, voice, None).await
+    }
+
+    /// Same as `speak`, but immediately aborts HTTP streaming and kills the audio player process
+    /// whenever `cancel` is set to `true` (used for instant barge-in and Stop button).
+    pub async fn speak_cancellable(
+        &self,
+        text: &str,
+        voice: Option<&str>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
         if !self.cfg.enabled || text.trim().is_empty() {
+            return Ok(());
+        }
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Ok(());
         }
         let url = format!("{}/audio/speech", self.base_v1());
@@ -213,12 +230,22 @@ impl PokkaTTSClient {
                 .send()
                 .await
             {
+                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return Ok(());
+                }
                 if resp.status().is_success() {
-                    if self.play_stream_decoupled(resp).await.is_ok() {
+                    if self.play_stream_decoupled(resp, cancel.clone()).await.is_ok() {
+                        return Ok(());
+                    }
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                         return Ok(());
                     }
                 }
             }
+        }
+
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(());
         }
 
         // Rock-solid fallback: non-streaming WAV (works even if server drops chunked PCM streams)
@@ -235,6 +262,9 @@ impl PokkaTTSClient {
             .send()
             .await
             .context("Pokka TTS request failed")?;
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         if !resp.status().is_success() {
             let code = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -244,21 +274,38 @@ impl PokkaTTSClient {
             .bytes()
             .await
             .context("Failed reading Pokka TTS WAV body")?;
-        self.play_audio_bytes(&bytes).await
+        self.play_audio_bytes(&bytes, cancel).await
     }
 
-    async fn play_stream_decoupled(&self, resp: reqwest::Response) -> Result<()> {
+    async fn play_stream_decoupled(
+        &self,
+        resp: reqwest::Response,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<()> {
         let mut stream = resp.bytes_stream();
         let mut head_buf: Vec<u8> = Vec::with_capacity(4096);
-        while head_buf.len() < 64 {
-            match stream.next().await {
-                Some(Ok(chunk)) => head_buf.extend_from_slice(&chunk),
-                Some(Err(e)) => bail!("initial stream error: {e}"),
-                None => break,
+        while head_buf.len() < 44 {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Ok(());
+            }
+            match tokio::time::timeout(Duration::from_millis(250), stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    head_buf.extend_from_slice(&chunk);
+                    // Start playback immediately if not a RIFF/WAVE header (raw PCM!)
+                    if head_buf.len() >= 4 && &head_buf[0..4] != b"RIFF" {
+                        break;
+                    }
+                }
+                Ok(Some(Err(e))) => bail!("initial stream error: {e}"),
+                Ok(None) => break,
+                Err(_) => continue,
             }
         }
         if head_buf.is_empty() {
             bail!("Pokka TTS returned 0 audio bytes");
+        }
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(());
         }
 
         let (start_offset, rate, channels) =
@@ -276,8 +323,15 @@ impl PokkaTTSClient {
             let _ = tx.send(head_buf[start_offset..].to_vec());
         }
 
+        let writer_cancel = cancel.clone();
         let writer_task = tokio::spawn(async move {
             while let Some(chunk) = rx.recv().await {
+                if writer_cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    break;
+                }
                 if stdin.write_all(&chunk).await.is_err() {
                     break;
                 }
@@ -287,23 +341,47 @@ impl PokkaTTSClient {
 
         let mut total_bytes = head_buf.len();
         let mut stream_err: Option<String> = None;
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(data) => {
+        let mut cancelled = false;
+        loop {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                cancelled = true;
+                break;
+            }
+            match tokio::time::timeout(Duration::from_millis(80), stream.next()).await {
+                Ok(Some(Ok(data))) => {
                     total_bytes += data.len();
                     if tx.send(data.to_vec()).is_err() {
                         break;
                     }
                 }
-                Err(e) => {
+                Ok(Some(Err(e))) => {
                     stream_err = Some(e.to_string());
                     break;
                 }
+                Ok(None) => break,
+                Err(_) => continue,
             }
         }
         drop(tx);
+        if cancelled {
+            let _ = child.kill().await;
+            let _ = writer_task.await;
+            let _ = child.wait().await;
+            return Ok(());
+        }
         let _ = writer_task.await;
-        let status = child.wait().await?;
+        // Wait for pw-play to finish, but poll cancel so barge-in kills buffered playback instantly!
+        let status = loop {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
+            match child.try_wait()? {
+                Some(s) => break s,
+                None => tokio::time::sleep(Duration::from_millis(40)).await,
+            }
+        };
 
         // Only fail if stream died before meaningful audio arrived (some servers close chunked EOF early)
         if let Some(err) = stream_err {
@@ -321,9 +399,12 @@ impl PokkaTTSClient {
         Ok(())
     }
 
-    async fn play_audio_bytes(&self, bytes: &[u8]) -> Result<()> {
+    async fn play_audio_bytes(&self, bytes: &[u8], cancel: Option<Arc<AtomicBool>>) -> Result<()> {
         if bytes.is_empty() {
             bail!("Pokka TTS returned 0 audio bytes");
+        }
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(());
         }
         let (start_offset, rate, channels) =
             parse_wav_header(bytes).unwrap_or((0, self.cfg.sample_rate, 1));
@@ -331,11 +412,31 @@ impl PokkaTTSClient {
         let stderr_pipe = child.stderr.take();
         if let Some(mut stdin) = child.stdin.take() {
             if start_offset < bytes.len() {
-                let _ = stdin.write_all(&bytes[start_offset..]).await;
+                // Write in small chunks so cancel kills playback almost instantly
+                for chunk in bytes[start_offset..].chunks(4800) {
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Ok(());
+                    }
+                    if stdin.write_all(chunk).await.is_err() {
+                        break;
+                    }
+                }
             }
             let _ = stdin.shutdown().await;
         }
-        let status = child.wait().await?;
+        let status = loop {
+            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Ok(());
+            }
+            match child.try_wait()? {
+                Some(s) => break s,
+                None => tokio::time::sleep(Duration::from_millis(40)).await,
+            }
+        };
         if !status.success() {
             let mut err_txt = String::new();
             if let Some(mut se) = stderr_pipe {
@@ -359,6 +460,18 @@ mod tests {
         let wav = pcm16_to_wav(&[1u8, 2, 3, 4], 24000);
         assert_eq!(parse_wav_header(&wav), Some((44, 24000, 1)));
         assert_eq!(parse_wav_header(&[0u8; 64]), None);
+    }
+
+    #[tokio::test]
+    async fn speak_cancellable_exits_immediately_when_cancelled() {
+        let cfg = TtsConfig {
+            base_url: "http://127.0.0.1:9/v1".to_string(),
+            ..Default::default()
+        };
+        let client = PokkaTTSClient::new(cfg).unwrap();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let res = client.speak_cancellable("hello", None, Some(cancel)).await;
+        assert!(res.is_ok());
     }
 
     #[tokio::test]

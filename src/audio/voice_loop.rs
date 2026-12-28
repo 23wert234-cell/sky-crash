@@ -62,7 +62,12 @@ impl VoiceController {
         if wav.len() <= 44 {
             return Ok(None);
         }
-        if let Ok(triage) = self.d1.triage_voice_command(&wav).await {
+        // Run d1-omni stop triage AND Cohere ASR transcription IN PARALLEL for much lower latency!
+        let (triage_res, asr_res) = tokio::join!(
+            self.d1.triage_voice_command(&wav),
+            self.asr.transcribe_wav(&wav, "goal.wav"),
+        );
+        if let Ok(triage) = triage_res {
             let is_stop = triage
                 .answers
                 .get("is_stop")
@@ -73,7 +78,7 @@ impl VoiceController {
                 return Ok(None);
             }
         }
-        let text = self.asr.transcribe_wav(&wav, "goal.wav").await?;
+        let text = asr_res?;
         if text.is_empty() {
             Ok(None)
         } else {

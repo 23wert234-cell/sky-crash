@@ -55,6 +55,13 @@ struct UiState {
     pending_confirm: Arc<Mutex<Option<oneshot::Sender<(bool, bool)>>>>,
     logs: Arc<Mutex<VecDeque<Value>>>,
     mic_muted: Arc<AtomicBool>,
+    active_tts_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+async fn cancel_active_speech(state: &UiState) {
+    if let Some(flag) = state.active_tts_cancel.lock().await.take() {
+        flag.store(true, Ordering::Relaxed);
+    }
 }
 
 async fn push_log(state: &UiState, level: &str, source: &str, message: impl Into<String>) {
@@ -613,6 +620,7 @@ pub async fn serve_ui(
         pending_confirm: Arc::new(Mutex::new(None)),
         logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
         mic_muted: Arc::new(AtomicBool::new(false)),
+        active_tts_cancel: Arc::new(Mutex::new(None)),
     };
     push_log(
         &state,
@@ -669,6 +677,7 @@ pub async fn serve_ui(
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     HudCommand::RunGoal { goal, vision } => {
+                        cancel_active_speech(&cmd_state).await;
                         let _ = cmd_state
                             .events_tx
                             .send(json!({"type": "run_started", "goal": goal}).to_string());
@@ -711,6 +720,8 @@ pub async fn serve_ui(
                             .send(json!({"type": "mute_state", "muted": muted}).to_string());
                     }
                     HudCommand::ListenVoice { vision } => {
+                        // Instant barge-in: stop speaking the moment the user clicks Mic!
+                        cancel_active_speech(&cmd_state).await;
                         if cmd_state.mic_muted.load(Ordering::Relaxed) {
                             push_log(&cmd_state, "WARN", "MIC", "Blocked recording: microphone is muted").await;
                             let _ = cmd_state
@@ -800,6 +811,7 @@ pub async fn serve_ui(
                         });
                     }
                     HudCommand::Stop => {
+                        cancel_active_speech(&cmd_state).await;
                         if let Some(flag) = active_mic_stop.lock().await.take() {
                             flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -1222,6 +1234,7 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             send_json(&mut stream, "200 OK", &json!({"ok": true, "muted": next})).await?;
         }
         ("POST", "/api/stop") => {
+            cancel_active_speech(&state).await;
             let _ = KillSwitch::trigger_stop_sentinel(None);
             send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
         }
@@ -1248,6 +1261,7 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
                     return Ok(());
                 }
             };
+            cancel_active_speech(&state).await;
             let st = state.clone();
             tokio::spawn(async move {
                 run_goal_for_ui(st, req).await;
@@ -1265,17 +1279,27 @@ async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_ena
     if !voice_enabled || !cfg.audio.tts.enabled || text.trim().is_empty() {
         return;
     }
+    // Cancel any previous speech before starting a new utterance
+    cancel_active_speech(state).await;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    *state.active_tts_cancel.lock().await = Some(Arc::clone(&cancel_flag));
+
     let _ = state
         .events_tx
         .send(json!({"type": "speaking", "text": text}).to_string());
     push_log(state, "INFO", "TTS", format!("Speaking: \"{text}\"")).await;
     match PokkaTTSClient::new(cfg.audio.tts.clone()) {
         Ok(tts) => {
-            if let Err(e) = tts.speak(text, None).await {
-                push_log(state, "ERR", "TTS", format!("Pokka TTS failed: {e:#}")).await;
-                let _ = state.events_tx.send(
-                    json!({"type": "error", "message": format!("Pokka TTS: {e}")}).to_string(),
-                );
+            if let Err(e) = tts
+                .speak_cancellable(text, None, Some(Arc::clone(&cancel_flag)))
+                .await
+            {
+                if !cancel_flag.load(Ordering::Relaxed) {
+                    push_log(state, "ERR", "TTS", format!("Pokka TTS failed: {e:#}")).await;
+                    let _ = state.events_tx.send(
+                        json!({"type": "error", "message": format!("Pokka TTS: {e}")}).to_string(),
+                    );
+                }
             }
         }
         Err(e) => {
@@ -1284,6 +1308,9 @@ async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_ena
                 json!({"type": "error", "message": format!("Pokka TTS init: {e}")}).to_string(),
             );
         }
+    }
+    if cancel_flag.load(Ordering::Relaxed) {
+        push_log(state, "INFO", "TTS", "Speech interrupted").await;
     }
     let _ = state
         .events_tx
