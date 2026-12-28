@@ -90,7 +90,7 @@ impl Default for Qwen4Config {
             fast_max_tokens: 200,
             smart_max_tokens: 3072,
             hard_recovery_max_tokens: 4096,
-            timeout_s: 30.0,
+            timeout_s: 90.0,
             supports_vision: true,
         }
     }

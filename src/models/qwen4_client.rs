@@ -16,7 +16,9 @@ pub struct Qwen4Client {
 impl Qwen4Client {
     pub fn new(cfg: Qwen4Config) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(2.0)))
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(90.0)))
+            .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for Qwen4")?;
         Ok(Self { http, cfg })
@@ -96,7 +98,7 @@ impl Qwen4Client {
             .json(&body)
             .send()
             .await
-            .context("Qwen4 chat_reply HTTP request failed")?;
+            .with_context(|| format!("Qwen4 chat_reply HTTP request failed ({url})"))?;
         if !resp.status().is_success() {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -140,14 +142,42 @@ impl Qwen4Client {
         });
 
         let started = Instant::now();
-        let resp = self
+        let resp = match self
             .http
             .post(&url)
             .bearer_auth(&self.cfg.api_key)
             .json(&body)
             .send()
             .await
-            .context("Qwen4 fast_tool_call HTTP request failed")?;
+        {
+            Ok(r) => r,
+            Err(first_err) => {
+                // Fast retry with thinking disabled on timeout/connection reset
+                let fallback_body = json!({
+                    "model": self.cfg.model,
+                    "messages": messages,
+                    "tools": qwen4_tools_schema(),
+                    "tool_choice": "required",
+                    "parallel_tool_calls": false,
+                    "temperature": 0.0,
+                    "max_tokens": self.cfg.fast_max_tokens.min(200),
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {
+                        "enable_thinking": false,
+                        "preserve_thinking": false
+                    }
+                });
+                self.http
+                    .post(&url)
+                    .bearer_auth(&self.cfg.api_key)
+                    .json(&fallback_body)
+                    .send()
+                    .await
+                    .with_context(|| {
+                        format!("Qwen4 fast_tool_call HTTP request failed ({url}): {first_err}")
+                    })?
+            }
+        };
         if !resp.status().is_success() {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -226,14 +256,42 @@ impl Qwen4Client {
         });
 
         let started = Instant::now();
-        let resp = self
+        let resp = match self
             .http
             .post(&url)
             .bearer_auth(&self.cfg.api_key)
             .json(&body)
             .send()
             .await
-            .context("Qwen4 smart_plan_or_recover HTTP request failed")?;
+        {
+            Ok(r) => r,
+            Err(first_err) => {
+                // Auto-recover from timeout/reset by retrying immediately in fast non-thinking mode
+                let fast_fallback = json!({
+                    "model": self.cfg.model,
+                    "messages": messages,
+                    "temperature": 0.0,
+                    "top_p": 0.9,
+                    "max_tokens": 1024,
+                    "reasoning_effort": "none",
+                    "chat_template_kwargs": {
+                        "enable_thinking": false,
+                        "preserve_thinking": false
+                    }
+                });
+                self.http
+                    .post(&url)
+                    .bearer_auth(&self.cfg.api_key)
+                    .json(&fast_fallback)
+                    .send()
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "Qwen4 smart_plan_or_recover HTTP request failed ({url}): {first_err}"
+                        )
+                    })?
+            }
+        };
         if !resp.status().is_success() {
             let code = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -319,7 +377,8 @@ fn extract_usage(v: &Value, latency_ms: u64) -> LLMUsage {
 }
 
 pub fn strip_json_fences(raw: &str) -> String {
-    let trimmed = raw.trim();
+    let no_think = strip_think_tags(raw);
+    let trimmed = no_think.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
         let rest = rest
             .strip_prefix("json")

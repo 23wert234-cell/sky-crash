@@ -38,7 +38,9 @@ struct RawD1Response {
 impl D1OmniClient {
     pub fn new(cfg: D1OmniConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs_f64(cfg.timeout_s.max(0.5)))
+            .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for d1-omni")?;
         let media_field = Arc::new(RwLock::new(cfg.media_field.clone()));

@@ -59,7 +59,9 @@ pub struct CohereASRClient {
 impl CohereASRClient {
     pub fn new(cfg: AsrConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
             .timeout(Duration::from_secs_f64(cfg.timeout_s.max(2.0)))
+            .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for Cohere ASR")?;
         Ok(Self { http, cfg })
