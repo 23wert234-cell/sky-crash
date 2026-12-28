@@ -16,7 +16,7 @@ use crate::audio::voice_loop::VoiceController;
 use crate::compositor::create_compositor_adapter;
 use crate::config::{expand_tilde, SkyCrashConfig};
 use crate::models::d1_client::D1OmniClient;
-use crate::models::qwen4_client::Qwen4Client;
+use crate::models::qwen4_client::{asks_about_screen, looks_like_chat_heuristically, Qwen4Client};
 use crate::orchestrator::fsm::{LiveDesktopBackend, Orchestrator, RunOptions};
 use crate::perception::atspi::AtsPiExtractor;
 use crate::perception::vision::capture_window_vision;
@@ -28,8 +28,10 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -51,6 +53,33 @@ struct UiState {
     config_path: PathBuf,
     events_tx: broadcast::Sender<String>,
     pending_confirm: Arc<Mutex<Option<oneshot::Sender<(bool, bool)>>>>,
+    logs: Arc<Mutex<VecDeque<Value>>>,
+    mic_muted: Arc<AtomicBool>,
+}
+
+async fn push_log(state: &UiState, level: &str, source: &str, message: impl Into<String>) {
+    let msg = message.into();
+    let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+    let entry = json!({
+        "type": "log",
+        "ts": ts,
+        "level": level,
+        "source": source,
+        "message": msg
+    });
+    {
+        let mut guard = state.logs.lock().await;
+        if guard.len() >= 250 {
+            guard.pop_front();
+        }
+        guard.push_back(entry.clone());
+    }
+    let _ = state.events_tx.send(entry.to_string());
+}
+
+#[derive(Debug, Deserialize)]
+struct MuteRequest {
+    muted: Option<bool>,
 }
 
 struct WebConfirmHook {
@@ -582,7 +611,22 @@ pub async fn serve_ui(
         config_path: resolved_cfg_path,
         events_tx,
         pending_confirm: Arc::new(Mutex::new(None)),
+        logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
+        mic_muted: Arc::new(AtomicBool::new(false)),
     };
+    push_log(
+        &state,
+        "INFO",
+        "SYS",
+        format!(
+            "Sky Crash started ({}) · d1={} · qwen4={} ({})",
+            if hud_mode { "HUD" } else { "Console" },
+            cfg.models.d1_omni.base_url,
+            cfg.models.qwen4.base_url,
+            cfg.models.qwen4.model
+        ),
+    )
+    .await;
 
     println!(
         "Sky Crash {} running at {url}",
@@ -645,15 +689,41 @@ pub async fn serve_ui(
                     }
                     HudCommand::StopListening => {
                         if let Some(flag) = active_mic_stop.lock().await.take() {
-                            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                            flag.store(true, Ordering::Relaxed);
                         }
                     }
+                    HudCommand::SetMuted(muted) => {
+                        cmd_state.mic_muted.store(muted, Ordering::Relaxed);
+                        if muted {
+                            if let Some(flag) = active_mic_stop.lock().await.take() {
+                                flag.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        push_log(
+                            &cmd_state,
+                            "INFO",
+                            "MIC",
+                            if muted { "Microphone muted" } else { "Microphone unmuted" },
+                        )
+                        .await;
+                        let _ = cmd_state
+                            .events_tx
+                            .send(json!({"type": "mute_state", "muted": muted}).to_string());
+                    }
                     HudCommand::ListenVoice { vision } => {
-                        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        if cmd_state.mic_muted.load(Ordering::Relaxed) {
+                            push_log(&cmd_state, "WARN", "MIC", "Blocked recording: microphone is muted").await;
+                            let _ = cmd_state
+                                .events_tx
+                                .send(json!({"type": "mute_state", "muted": true}).to_string());
+                            continue;
+                        }
+                        let stop_flag = Arc::new(AtomicBool::new(false));
                         *active_mic_stop.lock().await = Some(Arc::clone(&stop_flag));
                         let st = cmd_state.clone();
                         let mic_slot = Arc::clone(&active_mic_stop);
                         tokio::spawn(async move {
+                            push_log(&st, "INFO", "ASR", "Listening via PipeWire (pw-record --raw)...").await;
                             let _ = st.events_tx.send(json!({"type": "listening"}).to_string());
                             let cfg_snap = st.cfg.read().await.clone();
                             let level_tx = st.events_tx.clone();
@@ -683,6 +753,7 @@ pub async fn serve_ui(
                                     {
                                         Ok(t) => t,
                                         Err(e) => {
+                                            push_log(&st, "ERR", "ASR", format!("{e}")).await;
                                             let _ = st.events_tx.send(
                                                 json!({"type": "error", "message": format!("Mic/ASR: {e}")})
                                                     .to_string(),
@@ -692,6 +763,7 @@ pub async fn serve_ui(
                                     }
                                 }
                                 _ => {
+                                    push_log(&st, "ERR", "ASR", "Voice client init failed").await;
                                     let _ = st.events_tx.send(
                                         json!({"type": "error", "message": "Voice client init failed"})
                                             .to_string(),
@@ -701,6 +773,7 @@ pub async fn serve_ui(
                             };
                             *mic_slot.lock().await = None;
                             if let Some(goal) = transcript.filter(|s| !s.trim().is_empty()) {
+                                push_log(&st, "INFO", "ASR", format!("Transcript: \"{goal}\"")).await;
                                 let _ = st.events_tx.send(
                                     json!({"type": "transcript", "text": goal}).to_string(),
                                 );
@@ -719,6 +792,7 @@ pub async fn serve_ui(
                                 )
                                 .await;
                             } else {
+                                push_log(&st, "WARN", "ASR", "No speech detected").await;
                                 let _ = st
                                     .events_tx
                                     .send(json!({"type": "transcript", "text": ""}).to_string());
@@ -1118,6 +1192,35 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             runs.truncate(20);
             send_json(&mut stream, "200 OK", &json!({"runs": runs})).await?;
         }
+        ("GET", "/api/logs") => {
+            let list: Vec<Value> = state.logs.lock().await.iter().cloned().collect();
+            let muted = state.mic_muted.load(Ordering::Relaxed);
+            send_json(&mut stream, "200 OK", &json!({"logs": list, "muted": muted})).await?;
+        }
+        ("POST", "/api/logs/clear") => {
+            state.logs.lock().await.clear();
+            send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
+        }
+        ("POST", "/api/audio/mute") => {
+            let next = match serde_json::from_str::<MuteRequest>(&body).ok().and_then(|r| r.muted) {
+                Some(m) => {
+                    state.mic_muted.store(m, Ordering::Relaxed);
+                    m
+                }
+                None => !state.mic_muted.fetch_xor(true, Ordering::Relaxed),
+            };
+            push_log(
+                &state,
+                "INFO",
+                "MIC",
+                if next { "Microphone muted" } else { "Microphone unmuted" },
+            )
+            .await;
+            let _ = state
+                .events_tx
+                .send(json!({"type": "mute_state", "muted": next}).to_string());
+            send_json(&mut stream, "200 OK", &json!({"ok": true, "muted": next})).await?;
+        }
         ("POST", "/api/stop") => {
             let _ = KillSwitch::trigger_stop_sentinel(None);
             send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
@@ -1158,14 +1261,145 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
     Ok(())
 }
 
+async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_enabled: bool, text: &str) {
+    if !voice_enabled || !cfg.audio.tts.enabled || text.trim().is_empty() {
+        return;
+    }
+    let _ = state
+        .events_tx
+        .send(json!({"type": "speaking", "text": text}).to_string());
+    push_log(state, "INFO", "TTS", format!("Speaking: \"{text}\"")).await;
+    match PokkaTTSClient::new(cfg.audio.tts.clone()) {
+        Ok(tts) => {
+            if let Err(e) = tts.speak(text, None).await {
+                push_log(state, "ERR", "TTS", format!("Pokka TTS failed: {e:#}")).await;
+                let _ = state.events_tx.send(
+                    json!({"type": "error", "message": format!("Pokka TTS: {e}")}).to_string(),
+                );
+            }
+        }
+        Err(e) => {
+            push_log(state, "ERR", "TTS", format!("Pokka TTS init: {e}")).await;
+            let _ = state.events_tx.send(
+                json!({"type": "error", "message": format!("Pokka TTS init: {e}")}).to_string(),
+            );
+        }
+    }
+    let _ = state
+        .events_tx
+        .send(json!({"type": "speaking_done"}).to_string());
+}
+
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
     let cfg = state.cfg.read().await.clone();
+    push_log(&state, "INFO", "RUN", format!("Input: \"{}\"", req.goal)).await;
+
+    let d1 = match D1OmniClient::new(cfg.models.d1_omni.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            push_log(&state, "ERR", "D1", format!("d1-omni init: {e}")).await;
+            let _ = state.events_tx.send(
+                json!({"type": "error", "message": format!("d1-omni init: {e}")}).to_string(),
+            );
+            return;
+        }
+    };
+    let qwen4 = match Qwen4Client::new(cfg.models.qwen4.clone()) {
+        Ok(c) => c,
+        Err(e) => {
+            push_log(&state, "ERR", "QWEN4", format!("Qwen4 init: {e}")).await;
+            let _ = state.events_tx.send(
+                json!({"type": "error", "message": format!("Qwen4 init: {e}")}).to_string(),
+            );
+            return;
+        }
+    };
+
+    // Smart Intent Routing: greetings, questions, and screen-description queries go directly to
+    // conversational Qwen4 (no ydotoold required, no random desktop clicking, no meta-commentary!).
+    let is_chat = if req.plan_first {
+        false
+    } else if let Some(h) = looks_like_chat_heuristically(&req.goal) {
+        h
+    } else {
+        d1.classify_is_chat(&req.goal).await.unwrap_or(false)
+    };
+
+    if is_chat {
+        let mut screen_ctx = None;
+        if asks_about_screen(&req.goal) {
+            if let Ok(comp) = create_compositor_adapter(&cfg) {
+                if let Ok(win) = comp.get_active_window().await {
+                    let ext = AtsPiExtractor::new(cfg.perception.clone());
+                    let snap = ext.capture_snapshot(&win, "chat0").await;
+                    screen_ctx = Some(format!(
+                        "Window: {} ({})\nUI:\n{}",
+                        win.title, win.app_class, snap.ui_dsl
+                    ));
+                }
+            }
+        }
+        push_log(&state, "INFO", "QWEN4", "Routed to fast conversational chat mode").await;
+        match qwen4.chat_reply(&req.goal, screen_ctx.as_deref()).await {
+            Ok((reply, usage)) => {
+                push_log(
+                    &state,
+                    "INFO",
+                    "QWEN4",
+                    format!("Reply ({}ms): {reply}", usage.latency_ms),
+                )
+                .await;
+                let _ = state.events_tx.send(
+                    json!({
+                        "type": "run_finished",
+                        "status": "Done",
+                        "summary": reply,
+                        "steps": 1,
+                        "d1_steps": 0,
+                        "qwen4_fast_steps": 1,
+                        "qwen4_smart_steps": 0
+                    })
+                    .to_string(),
+                );
+                speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
+            }
+            Err(e) => {
+                push_log(&state, "ERR", "QWEN4", format!("Chat failed: {e:#}")).await;
+                let _ = state.events_tx.send(
+                    json!({
+                        "type": "run_finished",
+                        "status": "Failed",
+                        "summary": e.to_string(),
+                        "d1_steps": 0,
+                        "qwen4_fast_steps": 0,
+                        "qwen4_smart_steps": 0
+                    })
+                    .to_string(),
+                );
+            }
+        }
+        return;
+    }
+
+    if !cfg.actuation.resolved_ydotool_socket().exists() {
+        push_log(
+            &state,
+            "WARN",
+            "YDOTOOL",
+            format!(
+                "ydotoold socket missing at {} — desktop clicks/typing need ydotoold running",
+                cfg.actuation.resolved_ydotool_socket().display()
+            ),
+        )
+        .await;
+    }
 
     let comp = match create_compositor_adapter(&cfg) {
         Ok(c) => c,
         Err(e) => {
+            push_log(&state, "ERR", "COMP", format!("{e}")).await;
             let _ = state.events_tx.send(
                 json!({"type": "run_finished", "status": "Failed", "summary": e.to_string(), "d1_steps": 0, "qwen4_fast_steps": 0, "qwen4_smart_steps": 0}).to_string()
             );
@@ -1181,24 +1415,6 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         Arc::clone(&ks),
         cfg.clone(),
     ));
-    let d1 = match D1OmniClient::new(cfg.models.d1_omni.clone()) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = state.events_tx.send(
-                json!({"type": "error", "message": format!("d1-omni init: {e}")}).to_string(),
-            );
-            return;
-        }
-    };
-    let qwen4 = match Qwen4Client::new(cfg.models.qwen4.clone()) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = state.events_tx.send(
-                json!({"type": "error", "message": format!("Qwen4 init: {e}")}).to_string(),
-            );
-            return;
-        }
-    };
 
     let mut sec = cfg.security.clone();
     sec.confirm_backend = "voice".to_string(); // routes through WebConfirmHook
@@ -1244,32 +1460,17 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                 })
                 .to_string(),
             );
-            if req.voice && cfg.audio.tts.enabled && !res.summary.trim().is_empty() {
-                let _ = state
-                    .events_tx
-                    .send(json!({"type": "speaking", "text": res.summary}).to_string());
-                match PokkaTTSClient::new(cfg.audio.tts.clone()) {
-                    Ok(tts) => {
-                        if let Err(e) = tts.speak(&res.summary, None).await {
-                            let _ = state.events_tx.send(
-                                json!({"type": "error", "message": format!("Pokka TTS: {e}")})
-                                    .to_string(),
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let _ = state.events_tx.send(
-                            json!({"type": "error", "message": format!("Pokka TTS init: {e}")})
-                                .to_string(),
-                        );
-                    }
-                }
-                let _ = state
-                    .events_tx
-                    .send(json!({"type": "speaking_done"}).to_string());
-            }
+            push_log(
+                &state,
+                "INFO",
+                "RUN",
+                format!("Finished ({:?}): {}", res.status, res.summary),
+            )
+            .await;
+            speak_reply_if_enabled(&state, &cfg, req.voice, &res.summary).await;
         }
         Err(e) => {
+            push_log(&state, "ERR", "RUN", format!("Run failed: {e:#}")).await;
             let _ = state.events_tx.send(
                 json!({
                     "type": "run_finished",

@@ -337,6 +337,33 @@ impl D1OmniClient {
         )
         .await
     }
+
+    /// Classify whether a user utterance is casual conversation (`true`) or a desktop UI action (`false`).
+    pub async fn classify_is_chat(&self, text: &str) -> Result<bool> {
+        let questions = json!({
+            "route": {
+                "type": "choice",
+                "instructions": "Is the user just chatting/asking a question, or asking to control/automate apps on their desktop?",
+                "criteria": {
+                    "chat": "Greeting, small talk, question, joke, or general conversation requiring only a spoken/text reply.",
+                    "desktop_action": "Command to click, type, open/close apps, change settings, browse, or interact with the desktop UI."
+                }
+            }
+        });
+        let resp = self
+            .decide(Some(Value::String(format!("USER: {text}"))), questions, None)
+            .await?;
+        if let Some(ans) = resp.answers.get("route") {
+            let is_chat = ans.choice.as_deref() == Some("chat");
+            let prob = ans
+                .probabilities
+                .get("chat")
+                .copied()
+                .unwrap_or(if is_chat { 0.8 } else { 0.0 });
+            return Ok(is_chat && prob >= 0.65);
+        }
+        Ok(false)
+    }
 }
 
 #[cfg(test)]

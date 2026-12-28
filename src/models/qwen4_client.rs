@@ -44,6 +44,69 @@ impl Qwen4Client {
         }
     }
 
+    /// Fast conversational reply for greetings/questions (does NOT invoke desktop automation tools).
+    pub async fn chat_reply(&self, user_message: &str, screen_context: Option<&str>) -> Result<(String, LLMUsage)> {
+        let url = format!("{}/chat/completions", self.base());
+        let user_content = match screen_context {
+            Some(ctx) if !ctx.trim().is_empty() => {
+                format!("USER QUESTION: {user_message}\n\nCURRENT ACTIVE WINDOW:\n{ctx}")
+            }
+            _ => user_message.to_string(),
+        };
+        let body = json!({
+            "model": self.cfg.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are Sky Crash, a concise local Linux desktop assistant. Reply directly to the user in 1 to 2 natural spoken sentences. Never talk about 'the GOAL', never output meta-commentary, XML tags, tool JSON, or markdown."
+                },
+                {
+                    "role": "user",
+                    "content": user_content
+                }
+            ],
+            "temperature": 0.4,
+            "max_tokens": 160,
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {
+                "enable_thinking": false,
+                "preserve_thinking": false
+            }
+        });
+
+        let started = Instant::now();
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.cfg.api_key)
+            .json(&body)
+            .send()
+            .await
+            .context("Qwen4 chat_reply HTTP request failed")?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("Qwen4 chat_reply failed ({code}): {text}");
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .context("Qwen4 chat_reply invalid JSON")?;
+        let usage = extract_usage(&v, started.elapsed().as_millis() as u64);
+        let raw = v
+            .pointer("/choices/0/message/content")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let cleaned = strip_think_tags(raw);
+        let reply = if cleaned.is_empty() {
+            "I'm here and ready.".to_string()
+        } else {
+            cleaned
+        };
+        Ok((reply, usage))
+    }
+
     /// Tier 1: Fast generative single tool call (`reasoning_effort = low/none`, `preserve_thinking = false`).
     pub async fn fast_tool_call(&self, messages: &[Value]) -> Result<(ToolCall, LLMUsage)> {
         let url = format!("{}/chat/completions", self.base());
@@ -218,6 +281,69 @@ pub fn strip_json_fences(raw: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+fn strip_think_tags(raw: &str) -> String {
+    let mut s = raw.to_string();
+    while let Some(start) = s.find("<think>") {
+        if let Some(end_rel) = s[start..].find("</think>") {
+            let end = start + end_rel + "</think>".len();
+            s.replace_range(start..end, "");
+        } else {
+            s.truncate(start);
+            break;
+        }
+    }
+    s.trim().to_string()
+}
+
+/// Check if an input is obviously conversational chat vs a desktop automation command.
+pub fn looks_like_chat_heuristically(text: &str) -> Option<bool> {
+    let lower = text.trim().to_lowercase();
+    let cleaned: String = lower
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
+        .collect();
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() {
+        return Some(true);
+    }
+
+    // Explicit desktop automation verbs -> definitely desktop action
+    let action_verbs = [
+        "open ", "launch ", "start ", "close ", "click ", "press ", "type ", "write ",
+        "scroll ", "switch ", "focus ", "navigate ", "go to ", "search ", "find ",
+        "enable ", "disable ", "toggle ", "turn on ", "turn off ", "minimize ",
+        "maximize ", "move ", "resize ", "copy ", "paste ", "delete ", "save ",
+        "play ", "pause ", "mute ", "unmute ", "volume ", "screenshot",
+    ];
+    for v in action_verbs {
+        if norm.starts_with(v) || norm.contains(&format!(" {v}")) {
+            return Some(false);
+        }
+    }
+
+    // Pure greetings / small talk / mic tests / screen questions -> definitely chat
+    let greetings = [
+        "hello", "hi", "hey", "yo", "sup", "hola", "good morning", "good afternoon",
+        "good evening", "how are you", "whats up", "what s up", "can you hear me",
+        "do you hear me", "testing", "test", "hello there", "hi there", "hey there",
+        "thank you", "thanks", "who are you", "what are you", "what can you do",
+        "are you there", "are you working", "what is on my screen", "whats on my screen",
+        "what s on my screen", "what do you see", "describe my screen", "describe the screen",
+    ];
+    if greetings.iter().any(|g| norm == *g || norm.starts_with(&format!("{g} "))) {
+        return Some(true);
+    }
+    None
+}
+
+pub fn asks_about_screen(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("screen")
+        || lower.contains("window")
+        || lower.contains("what do you see")
+        || lower.contains("looking at")
 }
 
 #[cfg(test)]

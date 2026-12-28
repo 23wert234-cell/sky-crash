@@ -92,7 +92,8 @@ pub struct PokkaTTSClient {
 impl PokkaTTSClient {
     pub fn new(cfg: TtsConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(2.0)))
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs_f64(cfg.timeout_s.max(20.0)))
             .build()
             .context("Failed to build reqwest client for Pokka TTS")?;
         Ok(Self { http, cfg })
@@ -187,7 +188,9 @@ impl PokkaTTSClient {
     }
 
     /// Stream 24 kHz mono PCM (or auto-stripped WAV) from Pokka directly into PipeWire (`pw-play`),
-    /// `paplay`, or `aplay`. Falls back automatically from `pcm` to `wav` if the endpoint rejects `pcm`.
+    /// `paplay`, or `aplay`. Decouples HTTP draining from playback via an unbounded channel so
+    /// real-time audio playback never causes HTTP backpressure, and falls back to non-streaming WAV
+    /// automatically if the server rejects or drops chunked streaming.
     pub async fn speak(&self, text: &str, voice: Option<&str>) -> Result<()> {
         if !self.cfg.enabled || text.trim().is_empty() {
             return Ok(());
@@ -195,51 +198,62 @@ impl PokkaTTSClient {
         let url = format!("{}/audio/speech", self.base_v1());
         let chosen_voice = voice.unwrap_or(&self.cfg.voice);
 
-        let mut resp = self
-            .http
-            .post(&url)
-            .json(&json!({
-                "model": self.cfg.model,
-                "input": text,
-                "voice": chosen_voice,
-                "response_format": "pcm",
-                "stream": self.cfg.stream
-            }))
-            .send()
-            .await
-            .context("Pokka TTS streaming request failed")?;
-
-        // Fallback to WAV if endpoint rejects raw PCM streaming
-        if !resp.status().is_success() {
-            let retry = self
+        // Try streaming PCM first if enabled; fall back to buffered WAV on any HTTP/stream error
+        if self.cfg.stream {
+            if let Ok(resp) = self
                 .http
                 .post(&url)
                 .json(&json!({
                     "model": self.cfg.model,
                     "input": text,
                     "voice": chosen_voice,
-                    "response_format": "wav",
-                    "stream": false
+                    "response_format": "pcm",
+                    "stream": true
                 }))
                 .send()
                 .await
-                .context("Pokka TTS WAV fallback request failed")?;
-            resp = retry;
+            {
+                if resp.status().is_success() {
+                    if self.play_stream_decoupled(resp).await.is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
         }
 
+        // Rock-solid fallback: non-streaming WAV (works even if server drops chunked PCM streams)
+        let resp = self
+            .http
+            .post(&url)
+            .json(&json!({
+                "model": self.cfg.model,
+                "input": text,
+                "voice": chosen_voice,
+                "response_format": "wav",
+                "stream": false
+            }))
+            .send()
+            .await
+            .context("Pokka TTS request failed")?;
         if !resp.status().is_success() {
             let code = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            bail!("Pokka TTS stream failed ({code}): {body}");
+            bail!("Pokka TTS failed ({code}): {body}");
         }
+        let bytes = resp
+            .bytes()
+            .await
+            .context("Failed reading Pokka TTS WAV body")?;
+        self.play_audio_bytes(&bytes).await
+    }
 
+    async fn play_stream_decoupled(&self, resp: reqwest::Response) -> Result<()> {
         let mut stream = resp.bytes_stream();
-        // Sniff first >=44 bytes to detect whether server sent a RIFF/WAVE header or pure raw PCM
         let mut head_buf: Vec<u8> = Vec::with_capacity(4096);
         while head_buf.len() < 64 {
             match stream.next().await {
                 Some(Ok(chunk)) => head_buf.extend_from_slice(&chunk),
-                Some(Err(e)) => return Err(e).context("Error reading initial Pokka TTS bytes"),
+                Some(Err(e)) => bail!("initial stream error: {e}"),
                 None => break,
             }
         }
@@ -250,17 +264,74 @@ impl PokkaTTSClient {
         let (start_offset, rate, channels) =
             parse_wav_header(&head_buf).unwrap_or((0, self.cfg.sample_rate, 1));
         let (mut child, player_name) = spawn_raw_pcm_player(rate, channels)?;
-        let mut stderr_pipe = child.stderr.take();
+        let stderr_pipe = child.stderr.take();
+        let mut stdin = child
+            .stdin
+            .take()
+            .context("Failed to open audio player stdin")?;
 
-        if let Some(mut stdin) = child.stdin.take() {
-            if start_offset < head_buf.len() {
-                stdin.write_all(&head_buf[start_offset..]).await?;
-            }
-            while let Some(chunk) = stream.next().await {
-                let data = chunk.context("Error reading Pokka TTS audio stream")?;
-                if stdin.write_all(&data).await.is_err() {
+        // Decouple HTTP read from pw-play stdin so audio playback never backpressures HTTP
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        if start_offset < head_buf.len() {
+            let _ = tx.send(head_buf[start_offset..].to_vec());
+        }
+
+        let writer_task = tokio::spawn(async move {
+            while let Some(chunk) = rx.recv().await {
+                if stdin.write_all(&chunk).await.is_err() {
                     break;
                 }
+            }
+            let _ = stdin.shutdown().await;
+        });
+
+        let mut total_bytes = head_buf.len();
+        let mut stream_err: Option<String> = None;
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(data) => {
+                    total_bytes += data.len();
+                    if tx.send(data.to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    stream_err = Some(e.to_string());
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        let _ = writer_task.await;
+        let status = child.wait().await?;
+
+        // Only fail if stream died before meaningful audio arrived (some servers close chunked EOF early)
+        if let Some(err) = stream_err {
+            if total_bytes < 4800 {
+                bail!("stream interrupted ({err})");
+            }
+        }
+        if !status.success() {
+            let mut err_txt = String::new();
+            if let Some(mut se) = stderr_pipe {
+                let _ = se.read_to_string(&mut err_txt).await;
+            }
+            bail!("{player_name} exited with {status}: {}", err_txt.trim());
+        }
+        Ok(())
+    }
+
+    async fn play_audio_bytes(&self, bytes: &[u8]) -> Result<()> {
+        if bytes.is_empty() {
+            bail!("Pokka TTS returned 0 audio bytes");
+        }
+        let (start_offset, rate, channels) =
+            parse_wav_header(bytes).unwrap_or((0, self.cfg.sample_rate, 1));
+        let (mut child, player_name) = spawn_raw_pcm_player(rate, channels)?;
+        let stderr_pipe = child.stderr.take();
+        if let Some(mut stdin) = child.stdin.take() {
+            if start_offset < bytes.len() {
+                let _ = stdin.write_all(&bytes[start_offset..]).await;
             }
             let _ = stdin.shutdown().await;
         }

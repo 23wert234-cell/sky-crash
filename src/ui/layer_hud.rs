@@ -5,7 +5,7 @@
 //! zero tiling, zero `hyprland.conf` window rules required.
 
 use crate::ui::wayland_proto::{
-    evdev_to_char, LayerShellClient, WaylandEvent, BTN_LEFT, KB_INTERACTIVITY_NONE,
+    evdev_to_char, LayerShellClient, WaylandEvent, BTN_LEFT, BTN_RIGHT, KB_INTERACTIVITY_NONE,
     KB_INTERACTIVITY_ON_DEMAND,
 };
 use anyhow::Result;
@@ -28,6 +28,7 @@ pub enum HudCommand {
     RunGoal { goal: String, vision: bool },
     ListenVoice { vision: bool },
     StopListening,
+    SetMuted(bool),
     Stop,
     OpenConsole,
     Confirm { approved: bool, abort_run: bool },
@@ -127,9 +128,10 @@ struct HudUiState {
     repeat_rate: i32,
     repeat_delay_ms: i32,
     held_key: Option<(u32, Instant, Instant)>,
-    // Live microphone RMS level (0.0..1.0 normalized)
+    // Live microphone RMS level (0.0..1.0 normalized) + mute state
     mic_level: f32,
     mic_speech_active: bool,
+    mic_muted: bool,
     started_at: Instant,
     dirty: bool,
     should_quit: bool,
@@ -164,6 +166,7 @@ impl HudUiState {
             held_key: None,
             mic_level: 0.0,
             mic_speech_active: false,
+            mic_muted: false,
             started_at: Instant::now(),
             dirty: true,
             should_quit: false,
@@ -366,6 +369,20 @@ impl HudUiState {
         };
         let ty = v.get("type").and_then(|s| s.as_str()).unwrap_or("");
         match ty {
+            "mute_state" => {
+                let m = v.get("muted").and_then(|b| b.as_bool()).unwrap_or(false);
+                self.mic_muted = m;
+                if m {
+                    if self.mode == HudVisualMode::Listening {
+                        self.mode = HudVisualMode::Idle;
+                    }
+                    self.mic_level = 0.0;
+                    self.status = "MIC MUTED · right-click Mic or Ctrl+M to unmute".to_string();
+                } else {
+                    self.status = "MIC UNMUTED · ready".to_string();
+                }
+                self.dirty = true;
+            }
             "listening" => {
                 self.mode = HudVisualMode::Listening;
                 self.mic_level = 0.0;
@@ -692,6 +709,26 @@ pub fn run_native_layer_hud(
                     let zone = state.hit_test(state.pointer_x, state.pointer_y);
                     handle_click(zone, &mut state, &mut wl, &cmd_tx, font.as_ref());
                 }
+                WaylandEvent::PointerButton {
+                    button: BTN_RIGHT,
+                    pressed: true,
+                } => {
+                    let zone = state.hit_test(state.pointer_x, state.pointer_y);
+                    if zone == HitZone::Mic {
+                        state.mic_muted = !state.mic_muted;
+                        if state.mic_muted && state.mode == HudVisualMode::Listening {
+                            state.mode = HudVisualMode::Idle;
+                            state.mic_level = 0.0;
+                        }
+                        state.status = if state.mic_muted {
+                            "MIC MUTED · right-click Mic or Ctrl+M to unmute".to_string()
+                        } else {
+                            "MIC UNMUTED · ready".to_string()
+                        };
+                        let _ = cmd_tx.send(HudCommand::SetMuted(state.mic_muted));
+                        state.dirty = true;
+                    }
+                }
                 WaylandEvent::KeyboardEnter => {
                     state.focused = true;
                     state.dirty = true;
@@ -830,7 +867,9 @@ fn handle_click(
             state.dirty = true;
         }
         HitZone::Mic => {
-            if state.mode == HudVisualMode::Listening {
+            if state.mic_muted {
+                state.status = "MIC MUTED · right-click Mic or Ctrl+M to unmute".to_string();
+            } else if state.mode == HudVisualMode::Listening {
                 // Second click stops recording immediately and transcribes!
                 state.status = "TRANSCRIBING · Cohere ASR...".to_string();
                 let _ = cmd_tx.send(HudCommand::StopListening);
@@ -971,6 +1010,22 @@ fn handle_key(
                     let _ = cmd_tx.send(HudCommand::Stop);
                     state.clear_input();
                 }
+                state.dirty = true;
+                return;
+            }
+            50 => {
+                // Ctrl+M: toggle mic mute
+                state.mic_muted = !state.mic_muted;
+                if state.mic_muted && state.mode == HudVisualMode::Listening {
+                    state.mode = HudVisualMode::Idle;
+                    state.mic_level = 0.0;
+                }
+                state.status = if state.mic_muted {
+                    "MIC MUTED · right-click Mic or Ctrl+M to unmute".to_string()
+                } else {
+                    "MIC UNMUTED · ready".to_string()
+                };
+                let _ = cmd_tx.send(HudCommand::SetMuted(state.mic_muted));
                 state.dirty = true;
                 return;
             }
@@ -1589,16 +1644,20 @@ fn render_hud(
     );
 
     // 4. Right Hardware Action Buttons (Mic, Vision, Stop, Console)
-    // 4a. Mic Button
-    let mic_listening = st.mode == HudVisualMode::Listening;
-    let mic_fill = if mic_listening {
+    // 4a. Mic Button (supports Mute slash indicator)
+    let mic_listening = st.mode == HudVisualMode::Listening && !st.mic_muted;
+    let mic_fill = if st.mic_muted {
+        Rgba::rgb(46, 18, 18)
+    } else if mic_listening {
         Rgba::rgb(20, 83, 45)
     } else if st.hover == HitZone::Mic {
         Rgba::rgb(34, 30, 42)
     } else {
         Rgba::rgb(22, 22, 26)
     };
-    let mic_rim = if mic_listening {
+    let mic_rim = if st.mic_muted {
+        Rgba::rgb(220, 38, 38)
+    } else if mic_listening {
         Rgba::rgb(34, 197, 94)
     } else if st.hover == HitZone::Mic {
         NEON_PURPLE
@@ -1606,7 +1665,22 @@ fn render_hud(
         Rgba::rgb(63, 63, 70)
     };
     c.fill_round_rect(R_MIC, 8.0, mic_fill, Some((mic_rim, 1.0)));
-    draw_icon_mic(&mut c, R_MIC.x + 18.0, R_MIC.y + 18.0, Rgba::rgb(236, 236, 240));
+    let mic_icon_col = if st.mic_muted {
+        Rgba::rgb(148, 148, 158)
+    } else {
+        Rgba::rgb(236, 236, 240)
+    };
+    draw_icon_mic(&mut c, R_MIC.x + 18.0, R_MIC.y + 18.0, mic_icon_col);
+    if st.mic_muted {
+        c.stroke_line(
+            R_MIC.x + 8.0,
+            R_MIC.y + 8.0,
+            R_MIC.x + 28.0,
+            R_MIC.y + 28.0,
+            2.0,
+            Rgba::rgb(239, 68, 68),
+        );
+    }
 
     // 4b. Vision Toggle Button
     let vis_fill = if st.vision_on {

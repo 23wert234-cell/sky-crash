@@ -204,7 +204,7 @@ pub async fn record_utterance_wav_with_hooks(
         .stdout
         .take()
         .context("Failed to open audio recorder stdout")?;
-    let mut stderr_pipe = child.stderr.take();
+    let stderr_pipe = child.stderr.take();
 
     let max_s = max_override_s.unwrap_or(cfg.max_utterance_s).min(25.0);
     let silence_ms = cfg.silence_end_ms.clamp(450, 2000);

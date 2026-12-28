@@ -184,6 +184,7 @@
     <div id="topTitle" style="font-weight:700; font-size:0.9rem; text-transform:uppercase; letter-spacing:0.06em;">Console</div>
     <div class="row">
       <span id="runStatus" class="muted mono">IDLE</span>
+      <button class="btn-sm" id="muteBtn" onclick="toggleMute()">Mute Mic</button>
       <button class="btn-sm" id="updateBtn" onclick="runSelfUpdate()">Check / Update</button>
       <button class="btn-sm" onclick="window.open('/hud', '_blank')">Open Floating HUD</button>
       <button class="btn-stop btn-sm" onclick="triggerStop()">STOP</button>
@@ -231,6 +232,17 @@
         <div class="timeline" id="timeline">
           <div class="muted mono">Idle. Waiting for command.</div>
         </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live Output &amp; Error Console</span>
+          <div class="row">
+            <button class="btn-sm" onclick="copyDebugLogs()">Copy</button>
+            <button class="btn-sm" onclick="clearDebugLogs()">Clear</button>
+          </div>
+        </div>
+        <pre class="dsl mono" id="debugConsole" style="max-height:220px; min-height:110px;">Waiting for system output...</pre>
       </div>
     </section>
 
@@ -645,25 +657,65 @@ ev.onmessage = (msg) => {
       document.getElementById('confirmAction').textContent = data.action_summary;
       document.getElementById('confirmReason').textContent = data.reason;
       document.getElementById('confirmModal').classList.add('open');
+    } else if (data.type === 'log') {
+      appendDebugLog(data);
+    } else if (data.type === 'error') {
+      appendDebugLog({ ts: new Date().toTimeString().slice(0,8), level: 'ERR', source: 'HUD', message: data.message });
+    } else if (data.type === 'mute_state') {
+      renderMuteButton(!!data.muted);
     }
   } catch (e) { console.error(e); }
 };
 
-async function runSelfUpdate() {
-  const btn = document.getElementById('updateBtn');
-  btn.disabled = true; btn.textContent = 'Updating...';
-  addEventCard('sys', 'UPDATER', 'Fetching origin/main and building release binary...', '');
+function renderMuteButton(muted) {
+  const btn = document.getElementById('muteBtn');
+  if (!btn) return;
+  btn.textContent = muted ? 'MIC MUTED' : 'Mute Mic';
+  btn.style.borderColor = muted ? '#dc2626' : '';
+  btn.style.background = muted ? '#450a0a' : '';
+  btn.style.color = muted ? '#fca5a5' : '';
+}
+
+async function toggleMute() {
+  const d = await (await fetch('/api/audio/mute', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'
+  })).json();
+  if (d.ok) renderMuteButton(!!d.muted);
+}
+
+function appendDebugLog(entry) {
+  const pre = document.getElementById('debugConsole');
+  if (!pre) return;
+  if (pre.textContent === 'Waiting for system output...') pre.textContent = '';
+  const line = `[${entry.ts || '--:--:--'}] [${entry.level || 'INFO'}] [${entry.source || 'SYS'}] ${entry.message || ''}\n`;
+  pre.textContent += line;
+  pre.scrollTop = pre.scrollHeight;
+}
+
+async function loadDebugLogs() {
   try {
-    const d = await (await fetch('/api/update', { method: 'POST' })).json();
-    addEventCard('sys', d.updated ? 'UPDATED' : 'UP TO DATE', d.message || d.error || 'Done', '');
-  } catch (e) {
-    addEventCard('sys', 'UPDATE ERR', String(e), '');
-  } finally {
-    btn.disabled = false; btn.textContent = 'Check / Update';
-  }
+    const d = await (await fetch('/api/logs')).json();
+    renderMuteButton(!!d.muted);
+    const pre = document.getElementById('debugConsole');
+    if (d.logs && d.logs.length) {
+      pre.textContent = '';
+      for (const entry of d.logs) appendDebugLog(entry);
+    }
+  } catch (e) { console.error(e); }
+}
+
+async function clearDebugLogs() {
+  await fetch('/api/logs/clear', { method: 'POST' });
+  document.getElementById('debugConsole').textContent = '';
+}
+
+function copyDebugLogs() {
+  const txt = document.getElementById('debugConsole').textContent || '';
+  if (navigator.clipboard) navigator.clipboard.writeText(txt).catch(() => {});
 }
 
 refreshHealth();
+loadDebugLogs();
 </script>
 </body>
 </html>
