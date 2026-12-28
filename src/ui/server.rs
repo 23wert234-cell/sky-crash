@@ -113,46 +113,49 @@ struct HudResizeRequest {
 }
 
 /// Apply compositor-native always-on-top, pinned, borderless top-center placement for `Sky Crash HUD`.
-pub async fn configure_hud_overlay(expanded: bool) {
+pub async fn configure_hud_overlay(expanded: bool, wait_for_map: bool) {
     let h = if expanded {
         HUD_HEIGHT_EXPANDED
     } else {
         HUD_HEIGHT_COMPACT
     };
 
-    // Hyprland: register runtime window rules + live resize if already open
+    // Hyprland: register runtime windowrulev2 rules + post-map dispatch by exact window address
     if std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
         .map(|s| !s.is_empty())
         .unwrap_or(false)
     {
-        let rules = [
-            "float, title:^(Sky Crash HUD)$".to_string(),
-            "pin, title:^(Sky Crash HUD)$".to_string(),
-            "noborder, title:^(Sky Crash HUD)$".to_string(),
-            format!("size {HUD_WIDTH} {h}, title:^(Sky Crash HUD)$"),
-            format!(
-                "move 50%-{} {HUD_TOP_MARGIN}, title:^(Sky Crash HUD)$",
-                HUD_WIDTH / 2
-            ),
+        let selectors = [
+            "class:^(sky-crash-hud)$",
+            "title:^(Sky Crash HUD)$",
         ];
-        for r in rules {
-            let _ = Command::new("hyprctl")
-                .args(["keyword", "windowrulev2", &r])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+        for sel in selectors {
+            let rules = [
+                format!("float, {sel}"),
+                format!("pin, {sel}"),
+                format!("noborder, {sel}"),
+                format!("size {HUD_WIDTH} {h}, {sel}"),
+            ];
+            for r in rules {
+                let _ = Command::new("hyprctl")
+                    .args(["keyword", "windowrulev2", &r])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+            }
         }
-        let _ = Command::new("hyprctl")
-            .args([
-                "dispatch",
-                "resizewindowpixel",
-                &format!("exact {HUD_WIDTH} {h},title:^(Sky Crash HUD)$"),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
+
+        // Poll hyprctl -j clients to find the exact HUD window address and enforce float+pin+top-center
+        let attempts = if wait_for_map { 20 } else { 1 };
+        for _ in 0..attempts {
+            if enforce_hyprland_hud_by_address(h).await {
+                break;
+            }
+            if wait_for_map {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+        }
         return;
     }
 
@@ -215,10 +218,95 @@ pub async fn configure_hud_overlay(expanded: bool) {
     }
 }
 
+async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
+    let Ok(out) = Command::new("hyprctl").args(["-j", "clients"]).output().await else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let Ok(clients) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
+        return false;
+    };
+    let found = clients.iter().find(|c| {
+        let cls = c.get("class").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let init_title = c.get("initialTitle").and_then(|v| v.as_str()).unwrap_or("");
+        cls == "sky-crash-hud"
+            || init_cls == "sky-crash-hud"
+            || title.contains("Sky Crash HUD")
+            || init_title.contains("/hud")
+    });
+    let Some(win) = found else {
+        return false;
+    };
+    let Some(addr) = win.get("address").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let is_floating = win.get("floating").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_pinned = win.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+    let mon_id = win.get("monitor").and_then(|v| v.as_i64());
+
+    // Compute exact top-center X from active monitor logical width
+    let mut target_x = (1920 - HUD_WIDTH) / 2;
+    let mut target_y = HUD_TOP_MARGIN;
+    if let Ok(m_out) = Command::new("hyprctl").args(["-j", "monitors"]).output().await {
+        if let Ok(mons) = serde_json::from_slice::<Vec<Value>>(&m_out.stdout) {
+            let mon = mon_id
+                .and_then(|id| mons.iter().find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id)))
+                .or_else(|| mons.iter().find(|m| m.get("focused").and_then(|v| v.as_bool()) == Some(true)))
+                .or_else(|| mons.first());
+            if let Some(m) = mon {
+                let scale = m.get("scale").and_then(|v| v.as_f64()).filter(|s| *s > 0.0).unwrap_or(1.0);
+                let mx = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let my = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let mw = (m.get("width").and_then(|v| v.as_f64()).unwrap_or(1920.0) / scale).round() as i32;
+                target_x = mx + (mw - HUD_WIDTH) / 2;
+                target_y = my + HUD_TOP_MARGIN;
+            }
+        }
+    }
+
+    let sel = format!("address:{addr}");
+    if !is_floating {
+        let _ = Command::new("hyprctl").args(["dispatch", "togglefloating", &sel]).status().await;
+    }
+    if !is_pinned {
+        let _ = Command::new("hyprctl").args(["dispatch", "pin", &sel]).status().await;
+    }
+    let _ = Command::new("hyprctl")
+        .args(["dispatch", "resizewindowpixel", &format!("exact {HUD_WIDTH} {height},{sel}")])
+        .status()
+        .await;
+    let _ = Command::new("hyprctl")
+        .args(["dispatch", "movewindowpixel", &format!("exact {target_x} {target_y},{sel}")])
+        .status()
+        .await;
+    let _ = Command::new("hyprctl")
+        .args(["dispatch", "alterzorder", &format!("top,{sel}")])
+        .status()
+        .await;
+    true
+}
+
 /// Launch a frameless native-feeling desktop app window pointing at `url`.
-pub async fn launch_app_window(url: &str, width: i32, height: i32) {
+pub async fn launch_app_window(url: &str, width: i32, height: i32, hud_class: bool) {
     let app_arg = format!("--app={url}");
     let size_arg = format!("--window-size={width},{height}");
+    let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let profile_dir = if hud_class {
+        format!("{runtime}/sky-crash-hud-profile")
+    } else {
+        format!("{runtime}/sky-crash-ui-profile")
+    };
+    let user_data_arg = format!("--user-data-dir={profile_dir}");
+    let class_arg = if hud_class {
+        "--class=sky-crash-hud"
+    } else {
+        "--class=sky-crash-ui"
+    };
+
     let candidates = [
         "chromium",
         "google-chrome",
@@ -229,7 +317,14 @@ pub async fn launch_app_window(url: &str, width: i32, height: i32) {
     ];
     for bin in candidates {
         if Command::new(bin)
-            .args([app_arg.as_str(), size_arg.as_str()])
+            .args([
+                app_arg.as_str(),
+                size_arg.as_str(),
+                class_arg,
+                user_data_arg.as_str(),
+                "--no-first-run",
+                "--no-default-browser-check",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -260,7 +355,14 @@ pub async fn serve_ui(
         .await
         .with_context(|| format!("Failed to bind Sky Crash UI on {addr}"))?;
 
-    let resolved_cfg_path = config_path.unwrap_or_else(|| PathBuf::from("config.toml"));
+    let resolved_cfg_path = config_path.unwrap_or_else(|| {
+        let xdg_cfg = crate::config::expand_tilde("~/.config/sky-crash/config.toml");
+        if xdg_cfg.is_file() {
+            xdg_cfg
+        } else {
+            PathBuf::from("config.toml")
+        }
+    });
     let (events_tx, _) = broadcast::channel(256);
     let state = UiState {
         cfg: Arc::new(RwLock::new(cfg)),
@@ -276,21 +378,20 @@ pub async fn serve_ui(
     };
     println!(
         "Sky Crash {} running at {url}",
-        if hud_mode { "Floating HUD" } else { "App Studio" }
+        if hud_mode { "Floating HUD" } else { "Carbon Console" }
     );
     if open_window {
         let u = url.clone();
         tokio::spawn(async move {
             if hud_mode {
-                configure_hud_overlay(false).await;
-                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-                launch_app_window(&u, HUD_WIDTH, HUD_HEIGHT_COMPACT).await;
-                // Re-apply KWin keepAbove/position once window maps
-                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
-                configure_hud_overlay(false).await;
+                configure_hud_overlay(false, false).await;
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                launch_app_window(&u, HUD_WIDTH, HUD_HEIGHT_COMPACT, true).await;
+                // Poll Hyprland/KWin until the new window maps, then lock float+pin+top-center
+                configure_hud_overlay(false, true).await;
             } else {
                 tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-                launch_app_window(&u, 1360, 880).await;
+                launch_app_window(&u, 1360, 880, false).await;
             }
         });
     }
@@ -378,8 +479,22 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             let expanded = serde_json::from_str::<HudResizeRequest>(&body)
                 .map(|r| r.expanded)
                 .unwrap_or(false);
-            configure_hud_overlay(expanded).await;
+            configure_hud_overlay(expanded, false).await;
             send_json(&mut stream, "200 OK", &json!({"ok": true, "expanded": expanded})).await?;
+        }
+        ("GET", "/api/update/status") => {
+            let resp = match crate::updater::check_for_updates().await {
+                Ok(st) => serde_json::to_value(st).unwrap_or_else(|e| json!({"error": e.to_string()})),
+                Err(e) => json!({"error": e.to_string()}),
+            };
+            send_json(&mut stream, "200 OK", &resp).await?;
+        }
+        ("POST", "/api/update") => {
+            let resp = match crate::updater::perform_self_update().await {
+                Ok(res) => serde_json::to_value(res).unwrap_or_else(|e| json!({"error": e.to_string()})),
+                Err(e) => json!({"updated": false, "error": e.to_string()}),
+            };
+            send_json(&mut stream, "200 OK", &resp).await?;
         }
         ("GET", "/api/events") => {
             let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";

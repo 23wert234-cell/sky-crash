@@ -235,8 +235,13 @@
     </div>
 
     <div class="dpanel" id="dp-health">
-      <div class="row"><button class="btn-sm btn-primary" onclick="pingHealth()">Ping All</button><span class="sub-status" id="h_summary">--</span></div>
+      <div class="row">
+        <button class="btn-sm btn-primary" onclick="pingHealth()">Ping All</button>
+        <button class="btn-sm" id="hudUpdateBtn" onclick="runSelfUpdate()">Update App</button>
+        <span class="sub-status" id="h_summary">--</span>
+      </div>
       <div id="h_list" class="mono" style="font-size:0.75rem; line-height:1.8; color:#d4d4d8;"></div>
+      <div id="u_msg" class="sub-status"></div>
     </div>
   </div>
 </div>
@@ -360,6 +365,20 @@ async function pingHealth() {
     `TTS     (:8020) : ${d.tts ? 'ONLINE ('+d.tts_ms+'ms)' : 'OFFLINE'}`,
     `ydotoold socket : ${d.ydotoold ? 'READY' : 'MISSING'}`
   ].join('<br/>');
+}
+
+async function runSelfUpdate() {
+  const btn = document.getElementById('hudUpdateBtn');
+  btn.disabled = true; btn.textContent = 'Updating...';
+  document.getElementById('u_msg').textContent = 'Pulling from GitHub & rebuilding release binary...';
+  try {
+    const d = await (await fetch('/api/update', { method: 'POST' })).json();
+    document.getElementById('u_msg').textContent = d.message || d.error || 'Done';
+  } catch (e) {
+    document.getElementById('u_msg').textContent = 'Update error: ' + e;
+  } finally {
+    btn.disabled = false; btn.textContent = 'Update App';
+  }
 }
 
 function addStep(tier, title, body) {

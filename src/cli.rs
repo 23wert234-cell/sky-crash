@@ -77,6 +77,8 @@ pub enum Commands {
         #[arg(long, help = "Do not auto-open the desktop app window")]
         no_open: bool,
     },
+    /// Self-update Sky Crash from GitHub (git pull + cargo build --release + install)
+    Update,
     /// Trigger emergency stop sentinel file immediately
     Stop,
 }
@@ -124,6 +126,11 @@ pub async fn run_cli() -> Result<()> {
             no_open,
         } => {
             crate::ui::server::serve_ui(cfg, cli.config, &host, port, !no_open, false).await
+        }
+        Commands::Update => {
+            let res = crate::updater::perform_self_update().await?;
+            println!("{}", res.message);
+            Ok(())
         }
         Commands::Stop => unreachable!(),
     }
