@@ -14,49 +14,76 @@ HYPR_CONF_DIR="$HOME/.config/hypr"
 echo "=== Sky Crash Installer ==="
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$CONFIG_DIR" "$APP_DIR" "$ICON_DIR" "$HYPR_CONF_DIR"
 
-# 1. Download prebuilt binary / AppImage from GitHub Releases (fast, zero Rust compiling, no fuse2 required!)
-echo "[1/5] Downloading prebuilt Sky Crash from GitHub Releases..."
-INSTALLED_PREBUILT=0
-if curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/sky-crash-x86_64-linux"; then
-  chmod 755 "$BIN_DIR/sky-crash.new"
-  if "$BIN_DIR/sky-crash.new" --help >/dev/null 2>&1; then
-    mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
-    curl -fsSL --max-time 10 "$RELEASE_BASE/RELEASE_SHA.txt" | head -c 7 > "$INSTALL_DIR/installed_sha.txt" || true
-    INSTALLED_PREBUILT=1
-    echo "      Installed prebuilt Linux binary -> $BIN_DIR/sky-crash (no compiling, no fuse2 needed!)"
-  fi
-fi
+# 1. Install Sky Crash: use prebuilt binary if it matches latest `main`, otherwise build latest `main` from source immediately!
+FORCE_SOURCE=0
+for arg in "$@"; do
+  [ "$arg" = "--from-source" ] && FORCE_SOURCE=1
+done
 
-if [ "$INSTALLED_PREBUILT" -eq 0 ] && curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/SkyCrash-x86_64.AppImage"; then
-  chmod 755 "$BIN_DIR/sky-crash.new"
-  if "$BIN_DIR/sky-crash.new" --help >/dev/null 2>&1; then
-    mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
-    curl -fsSL --max-time 10 "$RELEASE_BASE/RELEASE_SHA.txt" | head -c 7 > "$INSTALL_DIR/installed_sha.txt" || true
-    INSTALLED_PREBUILT=1
-    echo "      Installed prebuilt AppImage -> $BIN_DIR/sky-crash (no compiling needed!)"
+LATEST_MAIN_SHA="$(git ls-remote "https://github.com/$REPO_SLUG.git" refs/heads/main 2>/dev/null | head -c 7 || true)"
+RELEASE_SHA="$(curl -fsSL --max-time 8 "$RELEASE_BASE/RELEASE_SHA.txt" 2>/dev/null | head -c 7 || true)"
+
+echo "[1/5] Checking Sky Crash release (main=${LATEST_MAIN_SHA:-unknown}, prebuilt=${RELEASE_SHA:-none})..."
+INSTALLED_PREBUILT=0
+
+if [ "$FORCE_SOURCE" -eq 0 ] && [ -n "$RELEASE_SHA" ] && { [ -z "$LATEST_MAIN_SHA" ] || [ "$RELEASE_SHA" = "$LATEST_MAIN_SHA" ]; }; then
+  echo "      Prebuilt release is up-to-date ($RELEASE_SHA)! Downloading..."
+  if curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/sky-crash-x86_64-linux"; then
+    chmod 755 "$BIN_DIR/sky-crash.new"
+    if "$BIN_DIR/sky-crash.new" --help >/dev/null 2>&1; then
+      mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
+      printf "%s\n" "$RELEASE_SHA" > "$INSTALL_DIR/installed_sha.txt"
+      INSTALLED_PREBUILT=1
+      echo "      Installed prebuilt Linux binary ($RELEASE_SHA) -> $BIN_DIR/sky-crash"
+    fi
+  fi
+
+  if [ "$INSTALLED_PREBUILT" -eq 0 ] && curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/SkyCrash-x86_64.AppImage"; then
+    chmod 755 "$BIN_DIR/sky-crash.new"
+    if "$BIN_DIR/sky-crash.new" --help >/dev/null 2>&1; then
+      mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
+      printf "%s\n" "$RELEASE_SHA" > "$INSTALL_DIR/installed_sha.txt"
+      INSTALLED_PREBUILT=1
+      echo "      Installed prebuilt AppImage ($RELEASE_SHA) -> $BIN_DIR/sky-crash"
+    fi
   fi
 fi
 
 if [ "$INSTALLED_PREBUILT" -eq 0 ]; then
   rm -f "$BIN_DIR/sky-crash.new"
-  echo "      Prebuilt release not ready yet; falling back to source build..."
+  if [ "$FORCE_SOURCE" -eq 1 ]; then
+    echo "      --from-source requested -> building latest main from source..."
+  elif [ -n "$LATEST_MAIN_SHA" ] && [ -n "$RELEASE_SHA" ] && [ "$RELEASE_SHA" != "$LATEST_MAIN_SHA" ]; then
+    echo "      GitHub Actions is still building $LATEST_MAIN_SHA (prebuilt is $RELEASE_SHA) -> building latest from source right now!"
+  else
+    echo "      Prebuilt release not ready yet -> building latest from source right now!"
+  fi
+
   for tool in git cargo; do
     if ! command -v "$tool" >/dev/null 2>&1; then
-      echo "[ERROR] '$tool' is required for source fallback."
+      echo "[ERROR] '$tool' is required to build from source."
       exit 1
     fi
   done
-  if [ -d "$INSTALL_DIR/.git" ]; then
+
+  # Reuse current directory if already inside a sky-crash git checkout (keeps Cargo build cache fast!)
+  BUILD_DIR="$INSTALL_DIR"
+  if [ -f "./Cargo.toml" ] && grep -q 'name = "sky-crash"' "./Cargo.toml" 2>/dev/null && [ -d "./.git" ]; then
+    BUILD_DIR="$PWD"
+    echo "      Reusing local checkout at $BUILD_DIR (fast incremental build)"
+    git -C "$BUILD_DIR" fetch origin main && git -C "$BUILD_DIR" pull --ff-only origin main || true
+  elif [ -d "$INSTALL_DIR/.git" ]; then
     git -C "$INSTALL_DIR" fetch origin main && git -C "$INSTALL_DIR" pull --ff-only origin main
   else
     git clone "https://github.com/$REPO_SLUG.git" "$INSTALL_DIR"
   fi
-  (cd "$INSTALL_DIR" && cargo build --release)
-  cp "$INSTALL_DIR/target/release/sky-crash" "$BIN_DIR/sky-crash.new"
+
+  (cd "$BUILD_DIR" && cargo build --release)
+  cp "$BUILD_DIR/target/release/sky-crash" "$BIN_DIR/sky-crash.new"
   chmod 755 "$BIN_DIR/sky-crash.new"
   mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
-  git -C "$INSTALL_DIR" rev-parse --short HEAD > "$INSTALL_DIR/installed_sha.txt" || true
-  echo "      Built and installed -> $BIN_DIR/sky-crash"
+  git -C "$BUILD_DIR" rev-parse --short HEAD > "$INSTALL_DIR/installed_sha.txt" || true
+  echo "      Built and installed ($(cat "$INSTALL_DIR/installed_sha.txt")) -> $BIN_DIR/sky-crash"
 fi
 
 # 2. Initialize config.toml (never overwrites existing user config)
