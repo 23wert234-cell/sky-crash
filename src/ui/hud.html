@@ -6,194 +6,219 @@
 <title>Sky Crash HUD</title>
 <style>
   :root {
-    --pill-bg: rgba(11, 15, 25, 0.94);
-    --drawer-bg: rgba(10, 14, 24, 0.96);
-    --border: rgba(148, 163, 184, 0.22);
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --cyan: #22d3ee;
-    --violet: #a78bfa;
-    --amber: #fbbf24;
-    --pink: #f472b6;
-    --emerald: #34d399;
-    --rose: #fb7185;
+    --bg: #050506;
+    --surface: #0d0d0f;
+    --surface-2: #141417;
+    --border: #26262b;
+    --border-hi: #3f3f46;
+    --text: #f4f4f5;
+    --muted: #8b8b94;
+    --ok: #22c55e;
+    --warn: #d97706;
+    --danger: #dc2626;
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     width: 100%; height: 100%;
-    background: #060911;
+    background: var(--bg);
     color: var(--text);
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
     overflow: hidden;
     user-select: none;
   }
+
+  /* Woven matte carbon-fiber twill */
+  .carbon {
+    background-color: #0b0b0d;
+    background-image:
+      linear-gradient(135deg, rgba(255,255,255,0.035) 25%, transparent 25%),
+      linear-gradient(225deg, rgba(255,255,255,0.025) 25%, transparent 25%),
+      linear-gradient(45deg, rgba(255,255,255,0.025) 25%, transparent 25%),
+      linear-gradient(315deg, rgba(255,255,255,0.035) 25%, #09090b 25%);
+    background-position: 6px 0, 6px 0, 0 0, 0 0;
+    background-size: 12px 12px;
+    background-repeat: repeat;
+  }
+
   .shell {
     display: flex; flex-direction: column; width: 100%; height: 100%;
     padding: 6px; gap: 8px;
   }
 
-  /* === FLOATING DYNAMIC-ISLAND PILL === */
+  /* === FLOATING TOP-CENTER CARBON PILL === */
   .pill {
     height: 62px; min-height: 62px;
-    background: var(--pill-bg);
-    border: 1px solid var(--border);
-    border-radius: 999px;
+    border: 1px solid var(--border-hi);
+    border-radius: 14px;
     padding: 6px 10px 6px 12px;
     display: flex; align-items: center; gap: 10px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.85), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    transition: border-color 0.15s ease;
   }
-  .pill.state-d1 { border-color: rgba(34,211,238,0.65); box-shadow: 0 0 24px rgba(34,211,238,0.25); }
-  .pill.state-fast { border-color: rgba(167,139,250,0.65); box-shadow: 0 0 24px rgba(167,139,250,0.25); }
-  .pill.state-smart { border-color: rgba(251,191,36,0.7); box-shadow: 0 0 24px rgba(251,191,36,0.25); }
-  .pill.state-listen { border-color: rgba(244,114,182,0.8); box-shadow: 0 0 26px rgba(244,114,182,0.32); }
-  .pill.state-confirm { border-color: rgba(251,113,133,0.85); box-shadow: 0 0 26px rgba(251,113,133,0.35); }
+  .pill.state-d1 { border-color: #d4d4d8; }
+  .pill.state-fast { border-color: #a1a1aa; }
+  .pill.state-smart { border-color: var(--warn); }
+  .pill.state-listen { border-color: var(--ok); }
+  .pill.state-confirm { border-color: var(--danger); }
 
-  /* Animated Orb + Waveform */
-  .orb-wrap {
-    width: 38px; height: 38px; border-radius: 50%; flex-shrink: 0;
-    background: radial-gradient(circle at 30% 30%, #22d3ee, #6366f1 70%, #0f172a);
-    display: flex; align-items: center; justify-content: center; gap: 2.5px;
-    box-shadow: 0 0 16px rgba(34, 211, 238, 0.45);
+  /* Hardware level meter */
+  .meter {
+    width: 34px; height: 34px; border-radius: 8px; flex-shrink: 0;
+    background: #070709; border: 1px solid var(--border-hi);
+    display: flex; align-items: center; justify-content: center; gap: 3px;
     cursor: pointer;
   }
   .bar {
-    width: 3px; height: 8px; border-radius: 99px; background: #fff; opacity: 0.9;
-    transition: height 0.15s ease;
+    width: 2.5px; height: 7px; border-radius: 1px; background: #a1a1aa;
+    transition: height 0.12s ease, background 0.15s ease;
   }
-  .pill.active .bar:nth-child(1) { animation: wave 0.65s infinite ease-in-out; }
-  .pill.active .bar:nth-child(2) { animation: wave 0.55s 0.12s infinite ease-in-out; }
-  .pill.active .bar:nth-child(3) { animation: wave 0.7s 0.24s infinite ease-in-out; }
-  @keyframes wave {
-    0%, 100% { height: 6px; }
-    50% { height: 20px; }
+  .pill.active .bar { background: #f4f4f5; }
+  .pill.state-listen .bar { background: var(--ok); }
+  .pill.state-confirm .bar { background: var(--danger); }
+  .pill.active .bar:nth-child(1) { animation: meter 0.6s infinite ease-in-out; }
+  .pill.active .bar:nth-child(2) { animation: meter 0.5s 0.12s infinite ease-in-out; }
+  .pill.active .bar:nth-child(3) { animation: meter 0.65s 0.24s infinite ease-in-out; }
+  @keyframes meter {
+    0%, 100% { height: 5px; }
+    50% { height: 18px; }
   }
 
-  /* Center Command / Status Input */
   .center {
-    flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1px;
+    flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 2px;
   }
   .hud-input {
     width: 100%; background: transparent; border: none; outline: none;
-    color: var(--text); font-size: 0.9rem; font-weight: 500;
+    color: var(--text); font-size: 0.9rem; font-weight: 500; letter-spacing: -0.01em;
   }
-  .hud-input::placeholder { color: var(--muted); }
+  .hud-input::placeholder { color: #63636e; }
   .sub-status {
     font-size: 0.7rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 
-  /* Iconic 3+1 Action Buttons */
   .actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
   .icon-btn {
-    width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--border);
-    background: rgba(30, 41, 59, 0.75); color: var(--text);
+    width: 36px; height: 36px; border-radius: 8px; border: 1px solid var(--border-hi);
+    background: linear-gradient(180deg, #1c1c21 0%, #111114 100%);
+    color: #d4d4d8;
     display: inline-flex; align-items: center; justify-content: center;
-    font-size: 1rem; cursor: pointer; transition: all 0.14s ease;
+    cursor: pointer; transition: all 0.12s ease;
   }
-  .icon-btn:hover { transform: scale(1.07); border-color: rgba(255,255,255,0.35); }
-  .icon-btn.mic.on { background: linear-gradient(135deg, #ec4899, #8b5cf6); border: none; box-shadow: 0 0 14px rgba(236,72,153,0.5); }
-  .icon-btn.vis.on { background: linear-gradient(135deg, #06b6d4, #3b82f6); border: none; }
-  .icon-btn.stop { background: rgba(225, 29, 72, 0.2); border-color: rgba(251, 113, 133, 0.45); color: var(--rose); }
-  .icon-btn.stop:hover { background: #e11d48; color: #fff; }
-  .icon-btn.gear.on { background: rgba(34,211,238,0.18); border-color: var(--cyan); color: var(--cyan); }
+  .icon-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+  .icon-btn:hover { background: #26262c; color: #fff; border-color: #52525b; }
+  .icon-btn.mic.on { background: #14532d; border-color: var(--ok); color: #fff; }
+  .icon-btn.vis.on { background: #27272a; border-color: #e4e4e7; color: #fff; }
+  .icon-btn.stop { background: #2a0d0f; border-color: #7f1d1d; color: #f87171; }
+  .icon-btn.stop:hover { background: var(--danger); border-color: #ef4444; color: #fff; }
+  .icon-btn.gear.on { background: #27272a; border-color: #e4e4e7; color: #fff; }
 
-  /* === EXPANDABLE DRAWER === */
   .drawer {
     display: none; flex: 1; min-height: 0;
-    background: var(--drawer-bg); border: 1px solid var(--border); border-radius: 18px;
+    border: 1px solid var(--border-hi); border-radius: 14px;
     padding: 12px; flex-direction: column; gap: 10px; overflow: hidden;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.85);
   }
   .drawer.open { display: flex; }
 
   .dtabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
   .dtab {
     background: transparent; border: 1px solid transparent; color: var(--muted);
-    padding: 5px 10px; border-radius: 8px; font-size: 0.76rem; font-weight: 700; cursor: pointer;
+    padding: 5px 10px; border-radius: 6px; font-size: 0.74rem; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer;
   }
-  .dtab.active { background: rgba(34,211,238,0.14); color: var(--cyan); border-color: rgba(34,211,238,0.3); }
+  .dtab:hover { color: var(--text); background: #18181b; }
+  .dtab.active { background: #1f1f24; color: #fff; border-color: var(--border-hi); }
 
   .dpanel { display: none; flex: 1; overflow-y: auto; flex-direction: column; gap: 8px; }
   .dpanel.active { display: flex; }
 
   .confirm-banner {
-    display: none; background: rgba(225,29,72,0.16); border: 1px solid rgba(251,113,133,0.5);
-    border-radius: 12px; padding: 8px 10px; align-items: center; justify-content: space-between; gap: 8px;
+    display: none; background: #1c0a0c; border: 1px solid #991b1b;
+    border-radius: 10px; padding: 8px 10px; align-items: center; justify-content: space-between; gap: 8px;
   }
   .confirm-banner.open { display: flex; }
 
   .step {
-    background: rgba(6,9,17,0.75); border: 1px solid var(--border); border-radius: 9px;
+    background: #0a0a0c; border: 1px solid var(--border); border-radius: 8px;
     padding: 7px 10px; font-size: 0.78rem; display: flex; flex-direction: column; gap: 3px;
   }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-  .badge { font-size: 0.66rem; font-weight: 700; padding: 2px 6px; border-radius: 5px; text-transform: uppercase; }
-  .b-d1 { background: rgba(34,211,238,0.18); color: var(--cyan); }
-  .b-fast { background: rgba(167,139,250,0.18); color: var(--violet); }
-  .b-smart { background: rgba(251,191,36,0.18); color: var(--amber); }
-  .b-sys { background: rgba(148,163,184,0.18); color: var(--muted); }
+  .badge { font-size: 0.65rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid var(--border-hi); }
+  .b-d1 { background: #18181b; color: #f4f4f5; }
+  .b-fast { background: #18181b; color: #d4d4d8; }
+  .b-smart { background: #261808; color: #fbbf24; border-color: #78350f; }
+  .b-sys { background: #111114; color: var(--muted); }
 
   .field { display: flex; flex-direction: column; gap: 3px; }
-  .field label { font-size: 0.7rem; color: var(--muted); font-weight: 600; }
+  .field label { font-size: 0.69rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
   .field input, .field select {
-    background: rgba(6,9,17,0.9); border: 1px solid var(--border); border-radius: 7px;
+    background: #070709; border: 1px solid var(--border); border-radius: 6px;
     color: var(--text); padding: 6px 8px; font-size: 0.78rem; outline: none;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
+  .field input:focus { border-color: #71717a; }
   .row { display: flex; gap: 6px; align-items: center; }
   .btn-sm {
-    border: 1px solid var(--border); background: #1e293b; color: var(--text);
-    border-radius: 7px; padding: 6px 10px; font-size: 0.75rem; font-weight: 600; cursor: pointer;
+    border: 1px solid var(--border-hi); background: #18181b; color: var(--text);
+    border-radius: 6px; padding: 6px 10px; font-size: 0.74rem; font-weight: 600; cursor: pointer;
   }
-  .btn-primary { background: linear-gradient(135deg, #06b6d4, #6366f1); border: none; color: #fff; }
-  .btn-stop-sm { background: #e11d48; border: none; color: #fff; }
+  .btn-sm:hover { background: #27272a; }
+  .btn-primary { background: #f4f4f5; border-color: #f4f4f5; color: #09090b; }
+  .btn-primary:hover { background: #d4d4d8; }
+  .btn-stop-sm { background: var(--danger); border-color: var(--danger); color: #fff; }
 </style>
 </head>
 <body>
 <div class="shell">
-  <!-- COMPACT FLOATING TOP-CENTER PILL -->
-  <div class="pill" id="pill">
-    <div class="orb-wrap" title="Click to launch / toggle drawer" onclick="toggleDrawer()">
+  <div class="pill carbon" id="pill">
+    <div class="meter" title="Toggle drawer" onclick="toggleDrawer()">
       <div class="bar"></div><div class="bar"></div><div class="bar"></div>
     </div>
 
     <div class="center">
-      <input id="goalInput" class="hud-input" placeholder="Ask Sky Crash or click 🎙️ to talk..." onkeydown="if(event.key==='Enter') startRun()" />
-      <div class="sub-status" id="subStatus">Ready · d1-omni + Qwen4 · Wayland</div>
+      <input id="goalInput" class="hud-input" placeholder="Command or press Mic to speak..." onkeydown="if(event.key==='Enter') startRun()" />
+      <div class="sub-status" id="subStatus">READY · D1-OMNI + QWEN4 · WAYLAND</div>
     </div>
 
-    <!-- THE 3 ICONIC BUTTONS + EXPAND -->
     <div class="actions">
-      <button class="icon-btn mic" id="micBtn" title="Speak (Cohere ASR + Pokka TTS)" onclick="listenAndRun()">🎙️</button>
-      <button class="icon-btn vis" id="visBtn" title="Toggle Force Vision Fallback" onclick="toggleVision()">👁️</button>
-      <button class="icon-btn stop" title="Emergency Stop (Kill-Switch)" onclick="triggerStop()">⏹️</button>
-      <button class="icon-btn gear" id="gearBtn" title="Expand Stream & Endpoint Editor" onclick="toggleDrawer()">⚙️</button>
+      <button class="icon-btn mic" id="micBtn" title="Speak (Cohere ASR + Pokka TTS)" onclick="listenAndRun()">
+        <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><line x1="12" y1="17" x2="12" y2="22"/><line x1="8" y1="22" x2="16" y2="22"/></svg>
+      </button>
+      <button class="icon-btn vis" id="visBtn" title="Toggle Vision Fallback" onclick="toggleVision()">
+        <svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+      <button class="icon-btn stop" title="Emergency Stop" onclick="triggerStop()">
+        <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor" stroke="none"/></svg>
+      </button>
+      <button class="icon-btn gear" id="gearBtn" title="Expand Drawer & Endpoints" onclick="toggleDrawer()">
+        <svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="9" cy="7" r="2" fill="#0d0d0f"/><circle cx="15" cy="12" r="2" fill="#0d0d0f"/><circle cx="11" cy="17" r="2" fill="#0d0d0f"/></svg>
+      </button>
     </div>
   </div>
 
-  <!-- INLINE CONFIRMATION BANNER -->
   <div class="confirm-banner" id="confirmBanner">
     <div style="min-width:0; flex:1;">
-      <div style="font-size:0.74rem; font-weight:700; color:var(--rose);">Confirm High-Risk Action</div>
+      <div style="font-size:0.72rem; font-weight:700; color:#f87171; text-transform:uppercase;">Confirm High-Risk Action</div>
       <div class="mono" id="confirmText" style="font-size:0.72rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
     </div>
     <div class="row">
-      <button class="btn-sm btn-primary" onclick="sendConfirm(true,false)">Yes</button>
-      <button class="btn-sm" onclick="sendConfirm(false,false)">No</button>
+      <button class="btn-sm btn-primary" onclick="sendConfirm(true,false)">Approve</button>
+      <button class="btn-sm" onclick="sendConfirm(false,false)">Deny</button>
       <button class="btn-sm btn-stop-sm" onclick="sendConfirm(false,true)">Stop</button>
     </div>
   </div>
 
-  <!-- EXPANDABLE DRAWER (LIVE STREAM + QUICK ENDPOINT EDITOR + STUDIO LINK) -->
-  <div class="drawer" id="drawer">
+  <div class="drawer carbon" id="drawer">
     <div class="dtabs">
-      <button class="dtab active" onclick="switchDTab('stream', this)">Live Stream</button>
+      <button class="dtab active" onclick="switchDTab('stream', this)">Stream</button>
       <button class="dtab" onclick="switchDTab('endpoints', this)">Endpoints</button>
-      <button class="dtab" onclick="switchDTab('health', this)">Health</button>
-      <button class="dtab" style="margin-left:auto;" onclick="window.open('/', '_blank')">Full Studio ↗</button>
+      <button class="dtab" onclick="switchDTab('health', this)">Status</button>
+      <button class="dtab" style="margin-left:auto;" onclick="window.open('/', '_blank')">Console ↗</button>
     </div>
 
     <div class="dpanel active" id="dp-stream">
       <div id="timeline" style="display:flex; flex-direction:column; gap:6px;">
-        <div class="sub-status">No steps yet. Type a command above or click 🎙️.</div>
+        <div class="sub-status">No steps yet. Type a command above or press Mic.</div>
       </div>
     </div>
 
@@ -204,14 +229,14 @@
       <div class="field"><label>Cohere ASR URL</label><input id="e_asr" /></div>
       <div class="field"><label>Pokka TTS URL</label><input id="e_tts" /></div>
       <div class="row" style="margin-top:4px;">
-        <button class="btn-sm btn-primary" onclick="saveQuickConfig()">Save &amp; Hot-Reload</button>
-        <span class="sub-status" id="e_msg">Saves to config.toml</span>
+        <button class="btn-sm btn-primary" onclick="saveQuickConfig()">Save &amp; Reload</button>
+        <span class="sub-status" id="e_msg">Writes to config.toml</span>
       </div>
     </div>
 
     <div class="dpanel" id="dp-health">
-      <div class="row"><button class="btn-sm btn-primary" onclick="pingHealth()">Ping All Services</button><span class="sub-status" id="h_summary">--</span></div>
-      <div id="h_list" class="mono" style="font-size:0.76rem; line-height:1.7;"></div>
+      <div class="row"><button class="btn-sm btn-primary" onclick="pingHealth()">Ping All</button><span class="sub-status" id="h_summary">--</span></div>
+      <div id="h_list" class="mono" style="font-size:0.75rem; line-height:1.8; color:#d4d4d8;"></div>
     </div>
   </div>
 </div>
@@ -250,15 +275,15 @@ function toggleVision() {
   forceVision = !forceVision;
   document.getElementById('visBtn').classList.toggle('on', forceVision);
   document.getElementById('subStatus').textContent = forceVision
-    ? 'Vision Fallback: FORCED ON (grim/spectacle)'
-    : 'Vision Fallback: Auto (AT-SPI2 fast mode)';
+    ? 'VISION: FORCED ON (GRIM/SPECTACLE)'
+    : 'VISION: AUTO (AT-SPI2 FAST MODE)';
 }
 
 async function startRun(voiceMode = false) {
   const goal = document.getElementById('goalInput').value.trim();
   if (!goal) return;
   setPillState('state-d1', true);
-  document.getElementById('subStatus').textContent = 'Running: ' + goal;
+  document.getElementById('subStatus').textContent = 'RUN: ' + goal;
   await fetch('/api/run', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({ goal, plan_first: false, vision: forceVision, voice: voiceMode, allow_destructive: false })
@@ -269,7 +294,7 @@ async function listenAndRun() {
   const btn = document.getElementById('micBtn');
   btn.classList.add('on');
   setPillState('state-listen', true);
-  document.getElementById('subStatus').textContent = 'Listening via PipeWire + Cohere ASR...';
+  document.getElementById('subStatus').textContent = 'LISTENING · PIPEWIRE + COHERE ASR...';
   try {
     const d = await (await fetch('/api/voice/listen', { method: 'POST' })).json();
     if (d.transcript) {
@@ -277,7 +302,7 @@ async function listenAndRun() {
       await startRun(true);
     } else {
       setPillState('', false);
-      document.getElementById('subStatus').textContent = d.error ? ('ASR: ' + d.error) : 'No speech detected.';
+      document.getElementById('subStatus').textContent = d.error ? ('ASR: ' + d.error) : 'NO SPEECH DETECTED';
     }
   } finally {
     btn.classList.remove('on');
@@ -288,7 +313,7 @@ async function triggerStop() {
   await fetch('/api/stop', { method: 'POST' });
   setPillState('', false);
   document.getElementById('confirmBanner').classList.remove('open');
-  document.getElementById('subStatus').textContent = 'STOPPED (kill-switch triggered)';
+  document.getElementById('subStatus').textContent = 'STOPPED · KILL-SWITCH ACTIVE';
 }
 
 async function sendConfirm(approved, abort_run) {
@@ -321,19 +346,19 @@ async function saveQuickConfig() {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(loadedCfg)
   })).json();
-  document.getElementById('e_msg').textContent = res.ok ? 'Saved & hot-reloaded!' : ('Err: ' + res.error);
+  document.getElementById('e_msg').textContent = res.ok ? 'SAVED & RELOADED' : ('ERR: ' + res.error);
   if (res.ok) pingHealth();
 }
 
 async function pingHealth() {
   const d = await (await fetch('/api/health')).json();
-  document.getElementById('h_summary').textContent = `Pinged in ${d.total_ms}ms`;
+  document.getElementById('h_summary').textContent = `${d.total_ms}ms`;
   document.getElementById('h_list').innerHTML = [
-    `d1-omni (:8030): ${d.d1_omni ? 'OK ('+d.d1_ms+'ms)' : 'OFFLINE'}`,
-    `Qwen4   (:8002): ${d.qwen4 ? 'OK ('+d.qwen4_ms+'ms)' : 'OFFLINE'}`,
-    `ASR     (:8010): ${d.asr ? 'OK ('+d.asr_ms+'ms)' : 'OFFLINE'}`,
-    `TTS     (:8020): ${d.tts ? 'OK ('+d.tts_ms+'ms)' : 'OFFLINE'}`,
-    `ydotoold sock  : ${d.ydotoold ? 'OK' : 'MISSING'}`
+    `d1-omni (:8030) : ${d.d1_omni ? 'ONLINE ('+d.d1_ms+'ms)' : 'OFFLINE'}`,
+    `Qwen4   (:8002) : ${d.qwen4 ? 'ONLINE ('+d.qwen4_ms+'ms)' : 'OFFLINE'}`,
+    `ASR     (:8010) : ${d.asr ? 'ONLINE ('+d.asr_ms+'ms)' : 'OFFLINE'}`,
+    `TTS     (:8020) : ${d.tts ? 'ONLINE ('+d.tts_ms+'ms)' : 'OFFLINE'}`,
+    `ydotoold socket : ${d.ydotoold ? 'READY' : 'MISSING'}`
   ].join('<br/>');
 }
 
@@ -354,11 +379,11 @@ ev.onmessage = (msg) => {
     if (d.type === 'step') {
       const st = d.tier === 'd1_omni' ? 'state-d1' : d.tier === 'qwen4_fast' ? 'state-fast' : 'state-smart';
       setPillState(st, true);
-      document.getElementById('subStatus').textContent = `Step ${d.step} [${d.tier}] ${d.action_summary} (${d.infer_ms}ms)`;
-      addStep(d.tier, `Step ${d.step} · ${d.tier}`, `${d.action_summary} → ${d.result} (${d.diff_summary})`);
+      document.getElementById('subStatus').textContent = `STEP ${d.step} [${d.tier.toUpperCase()}] ${d.action_summary} (${d.infer_ms}ms)`;
+      addStep(d.tier, `Step ${d.step} · ${d.tier}`, `${d.action_summary} -> ${d.result} (${d.diff_summary})`);
     } else if (d.type === 'run_finished') {
       setPillState('', false);
-      document.getElementById('subStatus').textContent = `${d.status}: ${d.summary}`;
+      document.getElementById('subStatus').textContent = `${d.status.toUpperCase()}: ${d.summary}`;
       addStep('sys', d.status, d.summary);
     } else if (d.type === 'confirm_request') {
       setPillState('state-confirm', true);
