@@ -561,18 +561,37 @@ async function listenVoice() {
   } finally { btn.disabled = false; btn.textContent = 'Mic (ASR)'; }
 }
 
-async function loadVoices() {
+async function loadVoices(selectName) {
   const d = await (await fetch('/api/voices')).json();
   const sel = document.getElementById('voiceSelect');
-  const list = Array.isArray(d) ? d : (d.voices || []);
-  if (list.length) {
+  const prev = selectName || sel.value;
+  const buckets = Array.isArray(d)
+    ? [d]
+    : [d.voices, d.data, d.cloned_voices, d.cloned, d.custom, d.items].filter(Array.isArray);
+  const seen = new Set();
+  const names = [];
+  for (const bucket of buckets) {
+    for (const v of bucket) {
+      const name = typeof v === 'string' ? v : (v.id || v.name || v.voice || '');
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        names.push(name);
+      }
+    }
+  }
+  if (selectName && !seen.has(selectName)) {
+    names.push(selectName);
+  }
+  if (names.length) {
     sel.innerHTML = '';
-    for (const v of list) {
-      const name = typeof v === 'string' ? v : (v.id || v.name || 'alloy');
-      const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
+    for (const name of names) {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
       sel.appendChild(opt);
     }
-    document.getElementById('ttsStatus').textContent = `${list.length} voices loaded`;
+    if (prev && names.includes(prev)) sel.value = prev;
+    document.getElementById('ttsStatus').textContent = `${names.length} voices loaded`;
   }
 }
 
@@ -591,7 +610,7 @@ async function cloneVoice() {
   document.getElementById('cloneStatus').textContent = 'Uploading...';
   const d = await (await fetch('/api/voices/clone', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, clip_path }) })).json();
   document.getElementById('cloneStatus').textContent = d.ok ? `Cloned "${name}"` : ('Error: ' + d.error);
-  if (d.ok) loadVoices();
+  if (d.ok) await loadVoices(name);
 }
 
 async function loadRuns() {

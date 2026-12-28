@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, mpsc};
 
 pub const LAYER_HUD_WIDTH: u32 = 580;
 pub const LAYER_HUD_COMPACT_H: u32 = 64;
-pub const LAYER_HUD_NOTCH_W: u32 = 160;
+pub const LAYER_HUD_NOTCH_W: u32 = 280;
 pub const LAYER_HUD_NOTCH_H: u32 = 10;
 pub const LAYER_HUD_DRAWER_H: u32 = 228;
 pub const LAYER_HUD_CONFIRM_H: u32 = 158;
