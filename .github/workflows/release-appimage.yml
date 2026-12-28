@@ -1,0 +1,96 @@
+name: Build & Release AppImage
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary (with TLS)
+        run: cargo build --release --locked --features tls
+
+      - name: Assemble AppDir & build SkyCrash-x86_64.AppImage
+        run: |
+          set -euo pipefail
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+
+          cp target/release/sky-crash AppDir/usr/bin/sky-crash
+          chmod 755 AppDir/usr/bin/sky-crash
+
+          cp assets/sky-crash.svg AppDir/sky-crash.svg
+          cp assets/sky-crash.svg AppDir/usr/share/icons/hicolor/scalable/apps/sky-crash.svg
+
+          cat > AppDir/sky-crash.desktop <<'EOF'
+          [Desktop Entry]
+          Name=Sky Crash
+          GenericName=Desktop Automation HUD
+          Comment=Local Wayland Desktop Automation HUD (d1-omni + Qwen4)
+          Exec=sky-crash hud
+          Icon=sky-crash
+          Terminal=false
+          Type=Application
+          Categories=Utility;System;
+          StartupWMClass=sky-crash-hud
+          EOF
+          cp AppDir/sky-crash.desktop AppDir/usr/share/applications/sky-crash.desktop
+
+          cat > AppDir/AppRun <<'EOF'
+          #!/usr/bin/env bash
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          if [ "$#" -eq 0 ]; then
+            exec "$HERE/usr/bin/sky-crash" hud
+          else
+            exec "$HERE/usr/bin/sky-crash" "$@"
+          fi
+          EOF
+          chmod 755 AppDir/AppRun
+
+          curl -fsSL -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage AppDir SkyCrash-x86_64.AppImage
+          chmod +x SkyCrash-x86_64.AppImage
+
+          cp target/release/sky-crash sky-crash-x86_64-linux
+          sha256sum SkyCrash-x86_64.AppImage sky-crash-x86_64-linux > SHA256SUMS.txt
+          echo "${GITHUB_SHA}" > RELEASE_SHA.txt
+
+      - name: Publish rolling latest GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Sky Crash (Latest Prebuilt AppImage)
+          body: |
+            Automated build from commit `${{ github.sha }}`.
+
+            ### Quick Install (No Compiling Required)
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/23wert234-cell/sky-crash/main/install.sh | bash
+            ```
+          prerelease: false
+          make_latest: true
+          files: |
+            SkyCrash-x86_64.AppImage
+            sky-crash-x86_64-linux
+            SHA256SUMS.txt
+            RELEASE_SHA.txt
