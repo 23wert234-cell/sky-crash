@@ -1349,29 +1349,125 @@ async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_ena
         .send(json!({"type": "speaking_done"}).to_string());
 }
 
-/// Instant fast-path for explicit URL / website navigation commands like
-/// `"go to chatgpt.com"`, `"open youtube.com"`, `"navigate to https://github.com/..."`,
-/// or a bare domain/URL like `"youtube.com"`.
+/// Known friendly site aliases mapped to `(full_url, display_name)`.
+const SITE_ALIASES: &[(&str, &str, &str)] = &[
+    ("youtube", "https://youtube.com", "youtube.com"),
+    ("yt", "https://youtube.com", "youtube.com"),
+    ("discord", "https://discord.com/app", "discord.com"),
+    ("hugging face", "https://huggingface.co", "huggingface.co"),
+    ("huggingface", "https://huggingface.co", "huggingface.co"),
+    ("hf", "https://huggingface.co", "huggingface.co"),
+    ("gmail", "https://mail.google.com", "mail.google.com"),
+    ("google mail", "https://mail.google.com", "mail.google.com"),
+    ("chatgpt", "https://chatgpt.com", "chatgpt.com"),
+    ("chat gpt", "https://chatgpt.com", "chatgpt.com"),
+    ("claude", "https://claude.ai", "claude.ai"),
+    ("perplexity", "https://perplexity.ai", "perplexity.ai"),
+    ("gemini", "https://gemini.google.com", "gemini.google.com"),
+    ("github", "https://github.com", "github.com"),
+    ("git hub", "https://github.com", "github.com"),
+    ("reddit", "https://reddit.com", "reddit.com"),
+    ("twitter", "https://x.com", "x.com"),
+    ("twitch", "https://twitch.tv", "twitch.tv"),
+    ("spotify", "https://open.spotify.com", "open.spotify.com"),
+    ("netflix", "https://netflix.com", "netflix.com"),
+    ("google", "https://google.com", "google.com"),
+    ("google drive", "https://drive.google.com", "drive.google.com"),
+    ("google docs", "https://docs.google.com", "docs.google.com"),
+    ("google sheets", "https://sheets.google.com", "sheets.google.com"),
+    ("google calendar", "https://calendar.google.com", "calendar.google.com"),
+    ("google maps", "https://maps.google.com", "maps.google.com"),
+    ("wikipedia", "https://wikipedia.org", "wikipedia.org"),
+    ("wiki", "https://wikipedia.org", "wikipedia.org"),
+    ("amazon", "https://amazon.com", "amazon.com"),
+    ("stack overflow", "https://stackoverflow.com", "stackoverflow.com"),
+    ("stackoverflow", "https://stackoverflow.com", "stackoverflow.com"),
+    ("notion", "https://notion.so", "notion.so"),
+    ("slack", "https://app.slack.com", "app.slack.com"),
+    ("linear", "https://linear.app", "linear.app"),
+    ("figma", "https://figma.com", "figma.com"),
+];
+
+/// Instant fast-path for explicit URL / website navigation commands and spoken ASR variants:
+/// - `"go to chatgpt.com"`, `"Open up YouTube dot com."`, `"navigate to https://github.com/..."`
+/// - `"go to Discord"`, `"Hugging face"`, `"gmail om"`, or bare domains like `"youtube.com"`.
 fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
-    let lower = goal.trim().to_lowercase();
+    let mut lower = goal
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ','))
+        .trim()
+        .to_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
     let prefixes = [
+        "open up ",
         "go to ",
+        "goto ",
         "open ",
         "navigate to ",
         "visit ",
         "take me to ",
         "launch ",
+        "head to ",
+        "pull up ",
+        "bring up ",
+        "load ",
+        "switch to ",
+        "show me ",
     ];
-    let matched_prefix = prefixes.iter().find_map(|p| lower.strip_prefix(p));
-    let rest = matched_prefix.map(str::trim).unwrap_or(lower.as_str());
-    // Without an action prefix, only trigger on a standalone domain or URL token.
-    if matched_prefix.is_none() && rest.split_whitespace().count() != 1 {
-        return None;
+    let (has_prefix, stripped) = match prefixes.iter().find_map(|p| lower.strip_prefix(p)) {
+        Some(rest) => (true, rest.trim().to_string()),
+        None => (false, lower),
+    };
+    let lower = stripped;
+    // Strip optional leading articles ("the ")
+    let lower = lower
+        .strip_prefix("the ")
+        .map(str::trim)
+        .unwrap_or(lower.as_str());
+    // Normalize spoken " dot " and common ASR TLD typos (e.g. "gmail om" -> "gmail.com")
+    let normalized = lower.replace(" dot ", ".");
+    let asr_tld_fixed = if let Some((base, tld)) = normalized.rsplit_once(' ') {
+        match tld {
+            "om" | "com" => format!("{base}.com"),
+            "org" => format!("{base}.org"),
+            "net" => format!("{base}.net"),
+            "io" => format!("{base}.io"),
+            "ai" => format!("{base}.ai"),
+            "co" => format!("{base}.co"),
+            "dev" => format!("{base}.dev"),
+            "gg" => format!("{base}.gg"),
+            "tv" => format!("{base}.tv"),
+            _ => normalized.clone(),
+        }
+    } else {
+        normalized.clone()
+    };
+
+    // 1. Exact alias match (works for multi-word names like "hugging face" or "google drive")
+    let alias_key = normalized.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | '?' | '!' | ')'));
+    if let Some((_, url, display)) = SITE_ALIASES.iter().find(|(k, _, _)| *k == alias_key) {
+        return Some(((*url).to_string(), (*display).to_string()));
     }
-    // Grab the first token that looks like a domain or http(s) URL
-    let token = rest
-        .split_whitespace()
-        .next()?
+    // Also match alias when ASR appended a broken TLD like "gmail om"
+    if let Some((base, _)) = asr_tld_fixed.split_once('.') {
+        if asr_tld_fixed != normalized {
+            if let Some((_, url, display)) = SITE_ALIASES.iter().find(|(k, _, _)| *k == base) {
+                return Some(((*url).to_string(), (*display).to_string()));
+            }
+        }
+    }
+
+    // 2. Direct domain / URL token match
+    let candidate = if asr_tld_fixed.split_whitespace().count() == 1 {
+        asr_tld_fixed.as_str()
+    } else if has_prefix {
+        asr_tld_fixed.split_whitespace().next()?
+    } else {
+        return None;
+    };
+    let token = candidate
         .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | '?' | '!' | ')'))
         .to_string();
     if token.is_empty() || token.contains(' ') {
@@ -1380,11 +1476,13 @@ fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
     let is_http = token.starts_with("http://") || token.starts_with("https://");
     let has_tld = [
         ".com", ".org", ".net", ".io", ".ai", ".dev", ".app", ".gg", ".tv", ".edu", ".gov", ".co",
-        ".me",
+        ".me", ".so", ".sh",
     ]
     .iter()
     .any(|tld| {
-        token.ends_with(tld) || token.contains(&format!("{tld}/")) || token.contains(&format!("{tld}?"))
+        token.ends_with(tld)
+            || token.contains(&format!("{tld}/"))
+            || token.contains(&format!("{tld}?"))
     });
     if !is_http && !has_tld {
         return None;
@@ -1700,6 +1798,22 @@ mod tests {
         assert_eq!(
             try_extract_open_url("youtube.com"),
             Some(("https://youtube.com".to_string(), "youtube.com".to_string()))
+        );
+        assert_eq!(
+            try_extract_open_url("Open up YouTube dot com."),
+            Some(("https://youtube.com".to_string(), "youtube.com".to_string()))
+        );
+        assert_eq!(
+            try_extract_open_url("go to Discord"),
+            Some(("https://discord.com/app".to_string(), "discord.com".to_string()))
+        );
+        assert_eq!(
+            try_extract_open_url("Hugging face"),
+            Some(("https://huggingface.co".to_string(), "huggingface.co".to_string()))
+        );
+        assert_eq!(
+            try_extract_open_url("gmail om"),
+            Some(("https://mail.google.com".to_string(), "mail.google.com".to_string()))
         );
         assert_eq!(try_extract_open_url("hello there"), None);
         assert_eq!(try_extract_open_url("check youtube.com later"), None);
