@@ -14,16 +14,32 @@ HYPR_CONF_DIR="$HOME/.config/hypr"
 echo "=== Sky Crash Installer ==="
 mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$CONFIG_DIR" "$APP_DIR" "$ICON_DIR" "$HYPR_CONF_DIR"
 
-# 1. Try downloading the prebuilt AppImage from GitHub Releases (fast, zero Rust compiling!)
-echo "[1/5] Downloading prebuilt SkyCrash-x86_64.AppImage from GitHub Releases..."
-if curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/SkyCrash-x86_64.AppImage"; then
+# 1. Download prebuilt binary / AppImage from GitHub Releases (fast, zero Rust compiling, no fuse2 required!)
+echo "[1/5] Downloading prebuilt Sky Crash from GitHub Releases..."
+INSTALLED_PREBUILT=0
+if curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/sky-crash-x86_64-linux"; then
   chmod 755 "$BIN_DIR/sky-crash.new"
-  mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
-  curl -fsSL --max-time 10 "$RELEASE_BASE/RELEASE_SHA.txt" | head -c 7 > "$INSTALL_DIR/installed_sha.txt" || true
-  echo "      Installed prebuilt AppImage -> $BIN_DIR/sky-crash (no compiling needed!)"
-else
+  if "$BIN_DIR/sky-crash.new" --help >/dev/null 2>&1; then
+    mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
+    curl -fsSL --max-time 10 "$RELEASE_BASE/RELEASE_SHA.txt" | head -c 7 > "$INSTALL_DIR/installed_sha.txt" || true
+    INSTALLED_PREBUILT=1
+    echo "      Installed prebuilt Linux binary -> $BIN_DIR/sky-crash (no compiling, no fuse2 needed!)"
+  fi
+fi
+
+if [ "$INSTALLED_PREBUILT" -eq 0 ] && curl -fsSL --max-time 120 -o "$BIN_DIR/sky-crash.new" "$RELEASE_BASE/SkyCrash-x86_64.AppImage"; then
+  chmod 755 "$BIN_DIR/sky-crash.new"
+  if "$BIN_DIR/sky-crash.new" --help >/dev/null 2>&1; then
+    mv -f "$BIN_DIR/sky-crash.new" "$BIN_DIR/sky-crash"
+    curl -fsSL --max-time 10 "$RELEASE_BASE/RELEASE_SHA.txt" | head -c 7 > "$INSTALL_DIR/installed_sha.txt" || true
+    INSTALLED_PREBUILT=1
+    echo "      Installed prebuilt AppImage -> $BIN_DIR/sky-crash (no compiling needed!)"
+  fi
+fi
+
+if [ "$INSTALLED_PREBUILT" -eq 0 ]; then
   rm -f "$BIN_DIR/sky-crash.new"
-  echo "      Prebuilt AppImage not ready yet; falling back to source build..."
+  echo "      Prebuilt release not ready yet; falling back to source build..."
   for tool in git cargo; do
     if ! command -v "$tool" >/dev/null 2>&1; then
       echo "[ERROR] '$tool' is required for source fallback."
@@ -98,17 +114,31 @@ chmod 644 "$APP_DIR/sky-crash.desktop" "$APP_DIR/sky-crash-console.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 
-# 5. Hyprland floating top-center hover rules
+# 5. Hyprland floating top-center hover rules (auto-detects Hyprland v0.53+ vs legacy windowrulev2)
 echo "[5/5] Writing Hyprland overlay rules -> $HYPR_CONF_DIR/sky-crash.conf..."
-cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
-# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland)
+HYPR_NEW_SYNTAX=1
+if command -v hyprctl >/dev/null 2>&1; then
+  HVER="$(hyprctl version 2>/dev/null | grep -oE 'v0\.[0-9]+' | head -n1 || true)"
+  HMINOR="${HVER#v0.}"
+  if [ -n "$HMINOR" ] && [ "$HMINOR" -lt 53 ] 2>/dev/null; then
+    HYPR_NEW_SYNTAX=0
+  fi
+fi
+
+if [ "$HYPR_NEW_SYNTAX" -eq 1 ]; then
+  cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
+# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland v0.53+)
 # Add `source = ~/.config/hypr/sky-crash.conf` to ~/.config/hypr/hyprland.conf
 
-windowrulev2 = float, class:^(sky-crash-hud)$
-windowrulev2 = pin, class:^(sky-crash-hud)$
-windowrulev2 = noborder, class:^(sky-crash-hud)$
-windowrulev2 = size 580 76, class:^(sky-crash-hud)$
-windowrulev2 = move 50%-290 14, class:^(sky-crash-hud)$
+windowrule = float 1, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrule = pin 1, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrule = size 580 76, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrule = move (monitor_w*0.5-290) 14, match:class ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+
+windowrule = float 1, match:title ^(.*Sky Crash HUD.*)$
+windowrule = pin 1, match:title ^(.*Sky Crash HUD.*)$
+windowrule = size 580 76, match:title ^(.*Sky Crash HUD.*)$
+windowrule = move (monitor_w*0.5-290) 14, match:title ^(.*Sky Crash HUD.*)$
 
 device {
     name = ydotoold-virtual-device
@@ -120,6 +150,31 @@ device {
 # bind = SUPER, SPACE, exec, ~/.local/bin/sky-crash hud
 # bind = SUPER, ESCAPE, exec, ~/.local/bin/sky-crash stop
 EOF
+else
+  cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
+# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland <0.53)
+# Add `source = ~/.config/hypr/sky-crash.conf` to ~/.config/hypr/hyprland.conf
+
+windowrulev2 = float, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = pin, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = noborder, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = size 580 76, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+windowrulev2 = move 50%-290 14, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
+
+windowrulev2 = float, title:^(.*Sky Crash HUD.*)$
+windowrulev2 = pin, title:^(.*Sky Crash HUD.*)$
+
+device {
+    name = ydotoold-virtual-device
+    accel_profile = flat
+    sensitivity = 0.0
+}
+
+# Optional global hotkeys:
+# bind = SUPER, SPACE, exec, ~/.local/bin/sky-crash hud
+# bind = SUPER, ESCAPE, exec, ~/.local/bin/sky-crash stop
+EOF
+fi
 
 echo ""
 echo "=== Install Complete ==="

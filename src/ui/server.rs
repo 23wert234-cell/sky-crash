@@ -112,6 +112,46 @@ struct HudResizeRequest {
     expanded: bool,
 }
 
+/// Return `(target_x, target_y)` centered near the top of the focused (or specified) Hyprland monitor.
+async fn hyprland_target_pos(mon_id: Option<i64>) -> (i32, i32) {
+    let mut target_x = (1920 - HUD_WIDTH) / 2;
+    let mut target_y = HUD_TOP_MARGIN;
+    if let Ok(m_out) = Command::new("hyprctl").args(["-j", "monitors"]).output().await {
+        if let Ok(mons) = serde_json::from_slice::<Vec<Value>>(&m_out.stdout) {
+            let mon = mon_id
+                .and_then(|id| {
+                    mons.iter()
+                        .find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id))
+                })
+                .or_else(|| {
+                    mons.iter()
+                        .find(|m| m.get("focused").and_then(|v| v.as_bool()) == Some(true))
+                })
+                .or_else(|| mons.first());
+            if let Some(m) = mon {
+                let scale = m
+                    .get("scale")
+                    .and_then(|v| v.as_f64())
+                    .filter(|s| *s > 0.0)
+                    .unwrap_or(1.0);
+                let mx = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let my = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                let mw = (m.get("width").and_then(|v| v.as_f64()).unwrap_or(1920.0) / scale)
+                    .round() as i32;
+                target_x = mx + (mw - HUD_WIDTH) / 2;
+                target_y = my + HUD_TOP_MARGIN;
+            }
+        }
+    }
+    (target_x, target_y)
+}
+
+fn is_hyprland_session() -> bool {
+    std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+}
+
 /// Apply compositor-native always-on-top, pinned, borderless top-center placement for `Sky Crash HUD`.
 pub async fn configure_hud_overlay(expanded: bool, wait_for_map: bool) {
     let h = if expanded {
@@ -120,34 +160,45 @@ pub async fn configure_hud_overlay(expanded: bool, wait_for_map: bool) {
         HUD_HEIGHT_COMPACT
     };
 
-    // Hyprland: register runtime windowrulev2 rules + post-map dispatch by exact window address
-    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
-        .map(|s| !s.is_empty())
-        .unwrap_or(false)
-    {
-        let selectors = [
-            "class:^(sky-crash-hud)$",
-            "title:^(Sky Crash HUD)$",
-        ];
-        for sel in selectors {
-            let rules = [
-                format!("float, {sel}"),
-                format!("pin, {sel}"),
-                format!("noborder, {sel}"),
-                format!("size {HUD_WIDTH} {h}, {sel}"),
-            ];
-            for r in rules {
-                let _ = Command::new("hyprctl")
-                    .args(["keyword", "windowrulev2", &r])
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status()
-                    .await;
-            }
-        }
+    // Hyprland: register BOTH Hyprland v0.53+ (`windowrule` with `match:`) and legacy (`windowrulev2`)
+    // in a single batch call, then enforce float + pin + size + top-center by exact window address.
+    if is_hyprland_session() {
+        let (tx, ty) = hyprland_target_pos(None).await;
+        let cls_re = r"^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$";
+        let title_re = r"^(.*Sky Crash HUD.*)$";
+
+        let batch_rules = [
+            // Modern Hyprland v0.53+ unified `windowrule` syntax
+            format!("keyword windowrule float 1, match:class {cls_re}"),
+            format!("keyword windowrule pin 1, match:class {cls_re}"),
+            format!("keyword windowrule size {HUD_WIDTH} {h}, match:class {cls_re}"),
+            format!("keyword windowrule move {tx} {ty}, match:class {cls_re}"),
+            format!("keyword windowrule float 1, match:title {title_re}"),
+            format!("keyword windowrule pin 1, match:title {title_re}"),
+            format!("keyword windowrule size {HUD_WIDTH} {h}, match:title {title_re}"),
+            format!("keyword windowrule move {tx} {ty}, match:title {title_re}"),
+            // Legacy Hyprland <0.53 `windowrulev2` syntax
+            format!("keyword windowrulev2 float, class:{cls_re}"),
+            format!("keyword windowrulev2 pin, class:{cls_re}"),
+            format!("keyword windowrulev2 noborder, class:{cls_re}"),
+            format!("keyword windowrulev2 size {HUD_WIDTH} {h}, class:{cls_re}"),
+            format!("keyword windowrulev2 move {tx} {ty}, class:{cls_re}"),
+            format!("keyword windowrulev2 float, title:{title_re}"),
+            format!("keyword windowrulev2 pin, title:{title_re}"),
+            format!("keyword windowrulev2 size {HUD_WIDTH} {h}, title:{title_re}"),
+            format!("keyword windowrulev2 move {tx} {ty}, title:{title_re}"),
+        ]
+        .join(" ; ");
+
+        let _ = Command::new("hyprctl")
+            .args(["--batch", &batch_rules])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
 
         // Poll hyprctl -j clients to find the exact HUD window address and enforce float+pin+top-center
-        let attempts = if wait_for_map { 20 } else { 1 };
+        let attempts = if wait_for_map { 45 } else { 1 };
         for _ in 0..attempts {
             if enforce_hyprland_hud_by_address(h).await {
                 break;
@@ -229,13 +280,25 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
         return false;
     };
     let found = clients.iter().find(|c| {
-        let cls = c.get("class").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
-        let init_cls = c.get("initialClass").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let cls = c
+            .get("class")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let init_cls = c
+            .get("initialClass")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_lowercase();
         let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
         let init_title = c.get("initialTitle").and_then(|v| v.as_str()).unwrap_or("");
-        cls == "sky-crash-hud"
-            || init_cls == "sky-crash-hud"
+        cls.contains("sky-crash-hud")
+            || init_cls.contains("sky-crash-hud")
+            || cls.contains("127.0.0.1__hud")
+            || init_cls.contains("127.0.0.1__hud")
             || title.contains("Sky Crash HUD")
+            || init_title.contains("Sky Crash HUD")
+            || title.contains("127.0.0.1:8765/hud")
             || init_title.contains("/hud")
     });
     let Some(win) = found else {
@@ -248,94 +311,187 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
     let is_pinned = win.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
     let mon_id = win.get("monitor").and_then(|v| v.as_i64());
 
-    // Compute exact top-center X from active monitor logical width
-    let mut target_x = (1920 - HUD_WIDTH) / 2;
-    let mut target_y = HUD_TOP_MARGIN;
-    if let Ok(m_out) = Command::new("hyprctl").args(["-j", "monitors"]).output().await {
-        if let Ok(mons) = serde_json::from_slice::<Vec<Value>>(&m_out.stdout) {
-            let mon = mon_id
-                .and_then(|id| mons.iter().find(|m| m.get("id").and_then(|v| v.as_i64()) == Some(id)))
-                .or_else(|| mons.iter().find(|m| m.get("focused").and_then(|v| v.as_bool()) == Some(true)))
-                .or_else(|| mons.first());
-            if let Some(m) = mon {
-                let scale = m.get("scale").and_then(|v| v.as_f64()).filter(|s| *s > 0.0).unwrap_or(1.0);
-                let mx = m.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let my = m.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let mw = (m.get("width").and_then(|v| v.as_f64()).unwrap_or(1920.0) / scale).round() as i32;
-                target_x = mx + (mw - HUD_WIDTH) / 2;
-                target_y = my + HUD_TOP_MARGIN;
-            }
-        }
+    let (target_x, target_y) = hyprland_target_pos(mon_id).await;
+    let sel = format!("address:{addr}");
+
+    // Ensure floating first (Hyprland requires a window to be floating before `pin` succeeds)
+    if !is_floating {
+        let _ = Command::new("hyprctl")
+            .args(["dispatch", "togglefloating", &sel])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    let sel = format!("address:{addr}");
-    if !is_floating {
-        let _ = Command::new("hyprctl").args(["dispatch", "togglefloating", &sel]).status().await;
-    }
+    let mut batch = Vec::new();
     if !is_pinned {
-        let _ = Command::new("hyprctl").args(["dispatch", "pin", &sel]).status().await;
+        batch.push(format!("dispatch pin {sel}"));
     }
+    batch.push(format!(
+        "dispatch resizewindowpixel exact {HUD_WIDTH} {height},{sel}"
+    ));
+    batch.push(format!(
+        "dispatch movewindowpixel exact {target_x} {target_y},{sel}"
+    ));
+    batch.push(format!("dispatch alterzorder top,{sel}"));
+
     let _ = Command::new("hyprctl")
-        .args(["dispatch", "resizewindowpixel", &format!("exact {HUD_WIDTH} {height},{sel}")])
-        .status()
-        .await;
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "movewindowpixel", &format!("exact {target_x} {target_y},{sel}")])
-        .status()
-        .await;
-    let _ = Command::new("hyprctl")
-        .args(["dispatch", "alterzorder", &format!("top,{sel}")])
+        .args(["--batch", &batch.join(" ; ")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .status()
         .await;
     true
 }
 
-/// Launch a frameless native-feeling desktop app window pointing at `url`.
-pub async fn launch_app_window(url: &str, width: i32, height: i32, hud_class: bool) {
-    let app_arg = format!("--app={url}");
-    let size_arg = format!("--window-size={width},{height}");
+fn find_in_path(bin: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+async fn has_flatpak_app(app_id: &str) -> bool {
+    if find_in_path("flatpak").is_none() {
+        return false;
+    }
+    Command::new("flatpak")
+        .args(["info", app_id])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+/// Build the best standalone app-window command `(program, args)` available on this Linux desktop.
+async fn resolve_browser_command(
+    url: &str,
+    width: i32,
+    height: i32,
+    hud_class: bool,
+) -> (String, Vec<String>) {
     let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
     let profile_dir = if hud_class {
         format!("{runtime}/sky-crash-hud-profile")
     } else {
         format!("{runtime}/sky-crash-ui-profile")
     };
-    let user_data_arg = format!("--user-data-dir={profile_dir}");
-    let class_arg = if hud_class {
-        "--class=sky-crash-hud"
+    let class_name = if hud_class {
+        "sky-crash-hud"
     } else {
-        "--class=sky-crash-ui"
+        "sky-crash-ui"
     };
+    let chromium_args = vec![
+        format!("--app={url}"),
+        format!("--window-size={width},{height}"),
+        format!("--class={class_name}"),
+        format!("--user-data-dir={profile_dir}"),
+        "--ozone-platform-hint=auto".to_string(),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+    ];
 
-    let candidates = [
+    // 1. Native Chromium-family browsers (frameless --app window)
+    let chromium_bins = [
         "chromium",
+        "chromium-browser",
+        "google-chrome-stable",
         "google-chrome",
         "brave",
         "brave-browser",
+        "vivaldi-stable",
         "vivaldi",
+        "microsoft-edge-stable",
         "microsoft-edge",
+        "thorium-browser",
+        "helium-browser",
+        "ungoogled-chromium",
     ];
-    for bin in candidates {
-        if Command::new(bin)
-            .args([
-                app_arg.as_str(),
-                size_arg.as_str(),
-                class_arg,
-                user_data_arg.as_str(),
-                "--no-first-run",
-                "--no-default-browser-check",
-            ])
+    for bin in chromium_bins {
+        if find_in_path(bin).is_some() {
+            return (bin.to_string(), chromium_args);
+        }
+    }
+
+    // 2. Flatpak Chromium-family browsers
+    let flatpak_chromium = [
+        "com.brave.Browser",
+        "com.google.Chrome",
+        "org.chromium.Chromium",
+        "com.vivaldi.Vivaldi",
+    ];
+    for app_id in flatpak_chromium {
+        if has_flatpak_app(app_id).await {
+            let mut args = vec!["run".to_string(), app_id.to_string()];
+            args.extend(chromium_args);
+            return ("flatpak".to_string(), args);
+        }
+    }
+
+    // 3. Firefox-family standalone window (respects --class on Wayland!)
+    let firefox_bins = ["firefox", "zen-browser", "floorp", "librewolf"];
+    for bin in firefox_bins {
+        if find_in_path(bin).is_some() {
+            return (
+                bin.to_string(),
+                vec![
+                    "--new-window".to_string(),
+                    format!("--class={class_name}"),
+                    format!("--name={class_name}"),
+                    url.to_string(),
+                ],
+            );
+        }
+    }
+
+    // 4. Generic fallback
+    ("xdg-open".to_string(), vec![url.to_string()])
+}
+
+/// Launch a frameless native-feeling desktop app window pointing at `url`.
+/// On Hyprland HUD mode, spawns via `hyprctl dispatch exec "[float; pin; size W H; move X Y] ..."`
+/// so Hyprland binds floating + pinned + top-center directly to the spawned window at creation time!
+pub async fn launch_app_window(url: &str, width: i32, height: i32, hud_class: bool) {
+    let (prog, args) = resolve_browser_command(url, width, height, hud_class).await;
+
+    if hud_class && is_hyprland_session() {
+        let (tx, ty) = hyprland_target_pos(None).await;
+        let escaped_cmd = std::iter::once(prog.as_str())
+            .chain(args.iter().map(|s| s.as_str()))
+            .map(|a| {
+                if a.contains(' ') || a.contains('\'') || a.contains('"') {
+                    format!("'{}'", a.replace('\'', "'\\''"))
+                } else {
+                    a.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rule_exec = format!("[float; pin; size {width} {height}; move {tx} {ty}] {escaped_cmd}");
+        if Command::new("hyprctl")
+            .args(["dispatch", "exec", &rule_exec])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
+            .status()
+            .await
+            .map(|s| s.success())
+            .unwrap_or(false)
         {
             return;
         }
     }
-    let _ = Command::new("xdg-open")
-        .arg(url)
+
+    let _ = Command::new(&prog)
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -116,8 +116,16 @@ pub async fn perform_self_update() -> Result<UpdateResult> {
             });
         }
 
+        let is_appimage = std::env::var("APPIMAGE")
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
         let staging = target_path.with_extension("new");
-        let asset_url = format!("{RELEASE_BASE}/SkyCrash-x86_64.AppImage");
+        let asset_name = if is_appimage {
+            "SkyCrash-x86_64.AppImage"
+        } else {
+            "sky-crash-x86_64-linux"
+        };
+        let asset_url = format!("{RELEASE_BASE}/{asset_name}");
         let dl = Command::new("curl")
             .args([
                 "-fsSL",
@@ -129,7 +137,7 @@ pub async fn perform_self_update() -> Result<UpdateResult> {
             ])
             .output()
             .await
-            .context("Failed running curl to download prebuilt AppImage")?;
+            .context("Failed running curl to download prebuilt release")?;
 
         if dl.status.success() && staging.exists() {
             #[cfg(unix)]
