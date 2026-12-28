@@ -1,15 +1,25 @@
-//! Zero-dependency-bloat async HTTP/1.1 + SSE server for Sky Crash Mission Control (`sky-crash ui`).
+//! Embedded real-time Mission Control Studio server (`sky-crash ui`).
+//!
+//! Auto-launches as a frameless desktop app window (`--app=...` on Chromium/Brave/Chrome/Edge/Vivaldi,
+//! falling back to `xdg-open`), and provides live endpoints for:
+//! - `GET/POST /api/config` (live edit & save to `config.toml` with instant hot-reload)
+//! - `GET /api/health` (parallel service health + latency checks)
+//! - `GET /api/dump-ui` & `POST /api/vision-capture` (AT-SPI2 + grim/spectacle preview)
+//! - `POST /api/run`, `POST /api/stop`, `POST /api/confirm`, `GET /api/events` (SSE)
+//! - `GET /api/voices`, `POST /api/tts/test`, `POST /api/voices/clone`, `POST /api/voice/listen`
+//! - `POST /api/calibrate` & `GET /api/runs`
 
 use crate::actuation::ydotool::YdotoolDriver;
 use crate::audio::asr::CohereASRClient;
 use crate::audio::tts::PokkaTTSClient;
 use crate::audio::voice_loop::VoiceController;
 use crate::compositor::create_compositor_adapter;
-use crate::config::SkyCrashConfig;
+use crate::config::{expand_tilde, SkyCrashConfig};
 use crate::models::d1_client::D1OmniClient;
 use crate::models::qwen4_client::Qwen4Client;
 use crate::orchestrator::fsm::{LiveDesktopBackend, Orchestrator, RunOptions};
 use crate::perception::atspi::AtsPiExtractor;
+use crate::perception::vision::capture_window_vision;
 use crate::safety::confirm::{ConfirmationGate, VoiceConfirmHook};
 use crate::safety::killswitch::KillSwitch;
 use crate::telemetry::TraceLogger;
@@ -17,16 +27,21 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, oneshot, Mutex};
+use tokio::process::Command;
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 
 const INDEX_HTML: &str = include_str!("index.html");
 
 #[derive(Clone)]
 struct UiState {
-    cfg: SkyCrashConfig,
+    cfg: Arc<RwLock<SkyCrashConfig>>,
+    config_path: PathBuf,
     events_tx: broadcast::Sender<String>,
     pending_confirm: Arc<Mutex<Option<oneshot::Sender<(bool, bool)>>>>,
 }
@@ -80,20 +95,74 @@ struct TtsTestRequest {
     voice: Option<String>,
 }
 
-pub async fn serve_ui(cfg: SkyCrashConfig, host: &str, port: u16) -> Result<()> {
+#[derive(Debug, Deserialize)]
+struct CloneVoiceRequest {
+    name: String,
+    clip_path: String,
+}
+
+/// Launch a frameless native-feeling desktop app window pointing at `url`.
+pub async fn launch_app_window(url: &str) {
+    let app_arg = format!("--app={url}");
+    let candidates = [
+        ("chromium", vec![app_arg.as_str(), "--window-size=1360,880"]),
+        ("google-chrome", vec![app_arg.as_str(), "--window-size=1360,880"]),
+        ("brave", vec![app_arg.as_str(), "--window-size=1360,880"]),
+        ("brave-browser", vec![app_arg.as_str(), "--window-size=1360,880"]),
+        ("vivaldi", vec![app_arg.as_str(), "--window-size=1360,880"]),
+        ("microsoft-edge", vec![app_arg.as_str(), "--window-size=1360,880"]),
+    ];
+    for (bin, args) in candidates {
+        if Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let _ = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+}
+
+pub async fn serve_ui(
+    cfg: SkyCrashConfig,
+    config_path: Option<PathBuf>,
+    host: &str,
+    port: u16,
+    open_window: bool,
+) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)
         .await
         .with_context(|| format!("Failed to bind Sky Crash UI on {addr}"))?;
 
-    let (events_tx, _) = broadcast::channel(128);
+    let resolved_cfg_path = config_path.unwrap_or_else(|| PathBuf::from("config.toml"));
+    let (events_tx, _) = broadcast::channel(256);
     let state = UiState {
-        cfg,
+        cfg: Arc::new(RwLock::new(cfg)),
+        config_path: resolved_cfg_path,
         events_tx,
         pending_confirm: Arc::new(Mutex::new(None)),
     };
 
-    println!("Sky Crash Mission Control UI running at http://{addr}");
+    let url = format!("http://{addr}");
+    println!("Sky Crash App Studio running at {url}");
+    if open_window {
+        let u = url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            launch_app_window(&u).await;
+        });
+    }
+
     loop {
         let (stream, _) = listener.accept().await?;
         let st = state.clone();
@@ -103,26 +172,66 @@ pub async fn serve_ui(cfg: SkyCrashConfig, host: &str, port: u16) -> Result<()> 
     }
 }
 
+async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, String)> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let mut header_end = 0usize;
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok((String::new(), String::new(), String::new()));
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = pos + 4;
+            break;
+        }
+        if raw.len() > 256 * 1024 {
+            break;
+        }
+    }
+    let header_str = String::from_utf8_lossy(&raw[..raw.len().min(header_end)]).to_string();
+    let mut lines = header_str.lines();
+    let req_line = lines.next().unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+
+    let mut content_len = 0usize;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    while raw.len() < header_end + content_len && raw.len() < 2 * 1024 * 1024 {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&raw[header_end.min(raw.len())..]).to_string();
+    Ok((method, path, body))
+}
+
 async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> {
-    let mut buf = vec![0u8; 65536];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
+    let (method, path, body) = read_http_request(&mut stream).await?;
+    if method.is_empty() {
         return Ok(());
     }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
-    let mut lines = req_str.lines();
-    let request_line = lines.next().unwrap_or("");
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET");
-    let path = parts.next().unwrap_or("/");
-    let body = req_str
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b)
-        .unwrap_or("");
 
-    match (method, path) {
+    match (method.as_str(), path.as_str()) {
         ("GET", "/") | ("GET", "/index.html") => {
-            send_response(&mut stream, "200 OK", "text/html; charset=utf-8", INDEX_HTML.as_bytes()).await?;
+            send_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                INDEX_HTML.as_bytes(),
+            )
+            .await?;
         }
         ("GET", "/api/events") => {
             let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
@@ -135,28 +244,71 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
                 }
             }
         }
-        ("GET", "/api/health") => {
-            let d1 = D1OmniClient::new(state.cfg.models.d1_omni.clone())?;
-            let qwen4 = Qwen4Client::new(state.cfg.models.qwen4.clone())?;
-            let asr = CohereASRClient::new(state.cfg.audio.asr.clone())?;
-            let tts = PokkaTTSClient::new(state.cfg.audio.tts.clone())?;
-            let (d1_ok, q_ok, asr_ok, tts_ok) =
-                tokio::join!(d1.health(), qwen4.health(), asr.health(), tts.health());
-            let ydo_ok = state.cfg.actuation.resolved_ydotool_socket().exists();
+        ("GET", "/api/config") => {
+            let cfg = state.cfg.read().await.clone();
             let resp = json!({
-                "d1_omni": d1_ok,
-                "qwen4": q_ok,
-                "asr": asr_ok,
-                "tts": tts_ok,
-                "ydotoold": ydo_ok
+                "config_path": state.config_path.to_string_lossy(),
+                "config": cfg
+            });
+            send_json(&mut stream, "200 OK", &resp).await?;
+        }
+        ("POST", "/api/config") => {
+            let parsed: Result<SkyCrashConfig, _> = serde_json::from_str(&body);
+            match parsed {
+                Ok(new_cfg) => {
+                    if let Err(e) = new_cfg.validate_endpoints() {
+                        send_json(&mut stream, "400 Bad Request", &json!({"ok": false, "error": e.to_string()})).await?;
+                        return Ok(());
+                    }
+                    let toml_str = toml::to_string_pretty(&new_cfg)?;
+                    if let Err(e) = tokio::fs::write(&state.config_path, &toml_str).await {
+                        send_json(&mut stream, "500 Internal Server Error", &json!({"ok": false, "error": format!("Failed writing {}: {e}", state.config_path.display())})).await?;
+                        return Ok(());
+                    }
+                    *state.cfg.write().await = new_cfg;
+                    send_json(
+                        &mut stream,
+                        "200 OK",
+                        &json!({"ok": true, "saved_to": state.config_path.to_string_lossy()}),
+                    )
+                    .await?;
+                }
+                Err(e) => {
+                    send_json(&mut stream, "400 Bad Request", &json!({"ok": false, "error": e.to_string()})).await?;
+                }
+            }
+        }
+        ("GET", "/api/health") => {
+            let cfg = state.cfg.read().await.clone();
+            let d1 = D1OmniClient::new(cfg.models.d1_omni.clone())?;
+            let qwen4 = Qwen4Client::new(cfg.models.qwen4.clone())?;
+            let asr = CohereASRClient::new(cfg.audio.asr.clone())?;
+            let tts = PokkaTTSClient::new(cfg.audio.tts.clone())?;
+
+            let t0 = Instant::now();
+            let (d1_r, q_r, asr_r, tts_r) = tokio::join!(
+                async { let s = Instant::now(); (d1.health().await, s.elapsed().as_millis() as u64) },
+                async { let s = Instant::now(); (qwen4.health().await, s.elapsed().as_millis() as u64) },
+                async { let s = Instant::now(); (asr.health().await, s.elapsed().as_millis() as u64) },
+                async { let s = Instant::now(); (tts.health().await, s.elapsed().as_millis() as u64) },
+            );
+            let ydo_ok = cfg.actuation.resolved_ydotool_socket().exists();
+            let resp = json!({
+                "d1_omni": d1_r.0, "d1_ms": d1_r.1,
+                "qwen4": q_r.0, "qwen4_ms": q_r.1,
+                "asr": asr_r.0, "asr_ms": asr_r.1,
+                "tts": tts_r.0, "tts_ms": tts_r.1,
+                "ydotoold": ydo_ok,
+                "total_ms": t0.elapsed().as_millis() as u64
             });
             send_json(&mut stream, "200 OK", &resp).await?;
         }
         ("GET", "/api/dump-ui") => {
-            let resp = match create_compositor_adapter(&state.cfg) {
+            let cfg = state.cfg.read().await.clone();
+            let resp = match create_compositor_adapter(&cfg) {
                 Ok(comp) => match comp.get_active_window().await {
                     Ok(win) => {
-                        let ext = AtsPiExtractor::new(state.cfg.perception.clone());
+                        let ext = AtsPiExtractor::new(cfg.perception.clone());
                         let snap = ext.capture_snapshot(&win, "ui0").await;
                         serde_json::to_value(snap).unwrap_or_else(|e| json!({"error": e.to_string()}))
                     }
@@ -166,8 +318,58 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             };
             send_json(&mut stream, "200 OK", &resp).await?;
         }
+        ("POST", "/api/vision-capture") => {
+            let cfg = state.cfg.read().await.clone();
+            let resp = match create_compositor_adapter(&cfg) {
+                Ok(comp) => match comp.get_active_window().await {
+                    Ok(win) => {
+                        let ext = AtsPiExtractor::new(cfg.perception.clone());
+                        let snap = ext.capture_snapshot(&win, "vis0").await;
+                        match capture_window_vision(&win, &snap.elements, &cfg.vision).await {
+                            Ok(frame) => json!({
+                                "ok": true,
+                                "data_uri": frame.data_uri,
+                                "orig_width": frame.orig_width,
+                                "orig_height": frame.orig_height,
+                                "scaled_width": frame.scaled_width,
+                                "scaled_height": frame.scaled_height,
+                                "capture_ms": frame.capture_ms
+                            }),
+                            Err(e) => json!({"ok": false, "error": e.to_string()}),
+                        }
+                    }
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            };
+            send_json(&mut stream, "200 OK", &resp).await?;
+        }
+        ("POST", "/api/calibrate") => {
+            let cfg = state.cfg.read().await.clone();
+            let resp = match create_compositor_adapter(&cfg) {
+                Ok(comp) => match comp.get_active_window().await {
+                    Ok(win) => {
+                        let cx = win.x + win.width / 2;
+                        let cy = win.y + win.height / 2;
+                        let ks = Arc::new(KillSwitch::new());
+                        let drv = YdotoolDriver::new(cfg.actuation.clone(), ks);
+                        match drv.move_absolute(cx, cy).await {
+                            Ok(()) => {
+                                let actual = comp.get_cursor_pos().await.ok().flatten();
+                                json!({"ok": true, "target": [cx, cy], "actual": actual})
+                            }
+                            Err(e) => json!({"ok": false, "error": e.to_string()}),
+                        }
+                    }
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            };
+            send_json(&mut stream, "200 OK", &resp).await?;
+        }
         ("GET", "/api/voices") => {
-            let resp = match PokkaTTSClient::new(state.cfg.audio.tts.clone()) {
+            let cfg = state.cfg.read().await.clone();
+            let resp = match PokkaTTSClient::new(cfg.audio.tts.clone()) {
                 Ok(tts) => tts
                     .list_voices()
                     .await
@@ -176,12 +378,30 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             };
             send_json(&mut stream, "200 OK", &resp).await?;
         }
+        ("POST", "/api/voices/clone") => {
+            let cfg = state.cfg.read().await.clone();
+            let resp = match serde_json::from_str::<CloneVoiceRequest>(&body) {
+                Ok(req) => match PokkaTTSClient::new(cfg.audio.tts.clone()) {
+                    Ok(tts) => {
+                        let p = expand_tilde(&req.clip_path);
+                        match tts.clone_voice(&req.name, &p).await {
+                            Ok(v) => json!({"ok": true, "result": v}),
+                            Err(e) => json!({"ok": false, "error": e.to_string()}),
+                        }
+                    }
+                    Err(e) => json!({"ok": false, "error": e.to_string()}),
+                },
+                Err(e) => json!({"ok": false, "error": e.to_string()}),
+            };
+            send_json(&mut stream, "200 OK", &resp).await?;
+        }
         ("POST", "/api/tts/test") => {
-            let parsed: TtsTestRequest = serde_json::from_str(body).unwrap_or(TtsTestRequest {
+            let cfg = state.cfg.read().await.clone();
+            let parsed: TtsTestRequest = serde_json::from_str(&body).unwrap_or(TtsTestRequest {
                 text: "Sky Crash online.".to_string(),
                 voice: None,
             });
-            let resp = match PokkaTTSClient::new(state.cfg.audio.tts.clone()) {
+            let resp = match PokkaTTSClient::new(cfg.audio.tts.clone()) {
                 Ok(tts) => match tts.speak(&parsed.text, parsed.voice.as_deref()).await {
                     Ok(()) => json!({"ok": true}),
                     Err(e) => json!({"ok": false, "error": e.to_string()}),
@@ -191,18 +411,19 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             send_json(&mut stream, "200 OK", &resp).await?;
         }
         ("POST", "/api/voice/listen") => {
+            let cfg = state.cfg.read().await.clone();
             let resp = match (
-                CohereASRClient::new(state.cfg.audio.asr.clone()),
-                PokkaTTSClient::new(state.cfg.audio.tts.clone()),
-                D1OmniClient::new(state.cfg.models.d1_omni.clone()),
+                CohereASRClient::new(cfg.audio.asr.clone()),
+                PokkaTTSClient::new(cfg.audio.tts.clone()),
+                D1OmniClient::new(cfg.models.d1_omni.clone()),
             ) {
                 (Ok(asr), Ok(tts), Ok(d1)) => {
                     let vc = VoiceController::new(
                         asr,
                         tts,
                         d1,
-                        state.cfg.audio.asr.clone(),
-                        state.cfg.audio.tts.clone(),
+                        cfg.audio.asr.clone(),
+                        cfg.audio.tts.clone(),
                     );
                     match vc.listen_for_goal().await {
                         Ok(Some(t)) => json!({"transcript": t}),
@@ -214,12 +435,39 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             };
             send_json(&mut stream, "200 OK", &resp).await?;
         }
+        ("GET", "/api/runs") => {
+            let cfg = state.cfg.read().await.clone();
+            let dir = expand_tilde(&cfg.general.trace_dir);
+            let mut runs = Vec::new();
+            if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+                while let Ok(Some(ent)) = entries.next_entry().await {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                        if let Some(name) = p.file_stem().and_then(|s| s.to_str()) {
+                            let content = tokio::fs::read_to_string(&p).await.unwrap_or_default();
+                            let lines: Vec<Value> = content
+                                .lines()
+                                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                                .collect();
+                            runs.push(json!({
+                                "run_id": name,
+                                "steps": lines.len(),
+                                "records": lines
+                            }));
+                        }
+                    }
+                }
+            }
+            runs.sort_by(|a, b| b["run_id"].as_str().cmp(&a["run_id"].as_str()));
+            runs.truncate(20);
+            send_json(&mut stream, "200 OK", &json!({"runs": runs})).await?;
+        }
         ("POST", "/api/stop") => {
             let _ = KillSwitch::trigger_stop_sentinel(None);
             send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
         }
         ("POST", "/api/confirm") => {
-            if let Ok(req) = serde_json::from_str::<ConfirmRequest>(body) {
+            if let Ok(req) = serde_json::from_str::<ConfirmRequest>(&body) {
                 if let Some(tx) = state.pending_confirm.lock().await.take() {
                     let _ = tx.send((req.approved, req.abort_run));
                 }
@@ -227,7 +475,7 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
         }
         ("POST", "/api/run") => {
-            let req: RunRequest = match serde_json::from_str(body) {
+            let req: RunRequest = match serde_json::from_str(&body) {
                 Ok(r) => r,
                 Err(e) => {
                     send_json(&mut stream, "400 Bad Request", &json!({"error": e.to_string()})).await?;
@@ -250,7 +498,9 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
-    let comp = match create_compositor_adapter(&state.cfg) {
+    let cfg = state.cfg.read().await.clone();
+
+    let comp = match create_compositor_adapter(&cfg) {
         Ok(c) => c,
         Err(e) => {
             let _ = state.events_tx.send(
@@ -259,36 +509,37 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             return;
         }
     };
-    let extractor = AtsPiExtractor::new(state.cfg.perception.clone());
-    let driver = YdotoolDriver::new(state.cfg.actuation.clone(), Arc::clone(&ks));
+    let extractor = AtsPiExtractor::new(cfg.perception.clone());
+    let driver = YdotoolDriver::new(cfg.actuation.clone(), Arc::clone(&ks));
     let desktop = Arc::new(LiveDesktopBackend::new(
         comp,
         extractor,
         driver,
         Arc::clone(&ks),
-        state.cfg.clone(),
+        cfg.clone(),
     ));
-    let Ok(d1) = D1OmniClient::new(state.cfg.models.d1_omni.clone()) else { return };
-    let Ok(qwen4) = Qwen4Client::new(state.cfg.models.qwen4.clone()) else { return };
+    let Ok(d1) = D1OmniClient::new(cfg.models.d1_omni.clone()) else { return };
+    let Ok(qwen4) = Qwen4Client::new(cfg.models.qwen4.clone()) else { return };
 
-    let mut sec = state.cfg.security.clone();
-    sec.confirm_backend = "voice".to_string(); // routes through our WebConfirmHook
+    let mut sec = cfg.security.clone();
+    sec.confirm_backend = "voice".to_string(); // routes through WebConfirmHook
     let hook: Arc<dyn VoiceConfirmHook> = Arc::new(WebConfirmHook {
         events_tx: state.events_tx.clone(),
         pending_confirm: state.pending_confirm.clone(),
     });
     let confirm_gate = ConfirmationGate::new(sec, Some(hook));
-    let logger = TraceLogger::new(&state.cfg.general.trace_dir).ok();
+    let logger = TraceLogger::new(&cfg.general.trace_dir).ok();
 
     let mut orch = Orchestrator::new(
-        state.cfg.clone(),
+        cfg.clone(),
         desktop,
         Arc::new(d1),
         Arc::new(qwen4),
         confirm_gate,
         ks,
         logger,
-    );
+    )
+    .with_event_tx(state.events_tx.clone());
 
     match orch
         .run(
@@ -315,7 +566,7 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                 .to_string(),
             );
             if req.voice {
-                if let Ok(tts) = PokkaTTSClient::new(state.cfg.audio.tts.clone()) {
+                if let Ok(tts) = PokkaTTSClient::new(cfg.audio.tts.clone()) {
                     let _ = tts.speak(&res.summary, None).await;
                 }
             }
@@ -361,9 +612,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_ui_html_is_present() {
+    fn embedded_studio_html_has_all_tabs() {
         assert!(INDEX_HTML.contains("Sky Crash"));
-        assert!(INDEX_HTML.contains("/api/events"));
-        assert!(INDEX_HTML.contains("Pokka 1.0 Voice Studio"));
+        assert!(INDEX_HTML.contains("/api/config"));
+        assert!(INDEX_HTML.contains("/api/vision-capture"));
+        assert!(INDEX_HTML.contains("/api/runs"));
+        assert!(INDEX_HTML.contains("Endpoints &amp; Settings"));
     }
 }

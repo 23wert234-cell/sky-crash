@@ -3,12 +3,13 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Sky Crash — Local Wayland Mission Control</title>
+<title>Sky Crash Studio — Local Wayland Automation</title>
 <style>
   :root {
-    --bg: #07090f;
-    --panel: rgba(16, 21, 34, 0.78);
-    --panel-solid: #101522;
+    --bg: #060911;
+    --sidebar: #0b101d;
+    --panel: rgba(17, 23, 38, 0.86);
+    --panel-solid: #111726;
     --border: rgba(148, 163, 184, 0.14);
     --text: #e2e8f0;
     --muted: #94a3b8;
@@ -17,231 +18,339 @@
     --amber: #fbbf24;
     --emerald: #34d399;
     --rose: #fb7185;
-    --glow: 0 0 28px rgba(34, 211, 238, 0.14);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
-    background: radial-gradient(circle at 12% 10%, rgba(34,211,238,0.10), transparent 38%),
-                radial-gradient(circle at 88% 15%, rgba(167,139,250,0.10), transparent 40%),
+    background: radial-gradient(circle at 15% 10%, rgba(34,211,238,0.08), transparent 36%),
+                radial-gradient(circle at 85% 12%, rgba(167,139,250,0.09), transparent 38%),
                 var(--bg);
     color: var(--text);
-    min-height: 100vh;
-    display: flex;
-    flex-direction: column;
+    height: 100vh; overflow: hidden;
+    display: grid; grid-template-columns: 230px 1fr;
   }
-  header {
-    display: flex; align-items: center; justify-content: space-between; gap: 12px;
-    padding: 14px 22px;
-    border-bottom: 1px solid var(--border);
-    background: rgba(7, 9, 15, 0.85);
-    backdrop-filter: blur(14px);
-    position: sticky; top: 0; z-index: 20;
+  /* Sidebar */
+  aside {
+    background: var(--sidebar); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; padding: 16px 12px; gap: 14px;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.02em; font-size: 1.05rem; }
+  .brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px; font-weight: 800; font-size: 1.05rem; letter-spacing: -0.02em; }
   .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
-  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 6px;
-    padding: 5px 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 500;
-    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+  nav { display: flex; flex-direction: column; gap: 4px; }
+  .nav-btn {
+    text-align: left; background: transparent; border: 1px solid transparent;
+    color: var(--muted); padding: 10px 12px; border-radius: 10px; font-weight: 600; font-size: 0.88rem; cursor: pointer;
+    display: flex; align-items: center; gap: 9px;
   }
+  .nav-btn:hover { background: rgba(148,163,184,0.08); color: var(--text); }
+  .nav-btn.active { background: rgba(34,211,238,0.12); color: var(--cyan); border-color: rgba(34,211,238,0.28); }
+
+  .side-health { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
+  .pill {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 6px 9px; border-radius: 8px; font-size: 0.74rem;
+    background: rgba(7,10,18,0.65); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill .lhs { display: inline-flex; align-items: center; gap: 6px; }
   .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: #475569; }
-  .pill.ok { color: #d1fae5; border-color: rgba(52,211,153,0.35); }
-  .pill.ok .dot { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
-  .pill.fail { color: #ffe4e6; border-color: rgba(251,113,133,0.35); }
+  .pill.ok { color: #d1fae5; border-color: rgba(52,211,153,0.3); }
+  .pill.ok .dot { background: var(--emerald); box-shadow: 0 0 7px var(--emerald); }
+  .pill.fail { color: #ffe4e6; border-color: rgba(251,113,133,0.3); }
   .pill.fail .dot { background: var(--rose); }
 
-  main {
-    display: grid;
-    grid-template-columns: 1.35fr 1fr;
-    gap: 16px;
-    padding: 18px 22px 28px;
-    max-width: 1520px; width: 100%; margin: 0 auto; flex: 1;
+  /* Main Workspace */
+  .workspace { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 12px 20px; border-bottom: 1px solid var(--border); background: rgba(6,9,17,0.8);
   }
-  @media (max-width: 1080px) { main { grid-template-columns: 1fr; } }
+  .content { flex: 1; overflow-y: auto; padding: 18px 20px 28px; }
+  .tab { display: none; flex-direction: column; gap: 16px; max-width: 1320px; margin: 0 auto; }
+  .tab.active { display: flex; }
 
   .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 16px;
-    backdrop-filter: blur(12px);
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
     display: flex; flex-direction: column; gap: 12px;
   }
-  .card-title {
-    display: flex; align-items: center; justify-content: space-between;
-    font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600;
-  }
+  .card-title { display: flex; align-items: center; justify-content: space-between; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 700; }
 
-  /* Command Bar */
-  .cmd-wrap { grid-column: 1 / -1; box-shadow: var(--glow); }
-  .cmd-row { display: flex; gap: 10px; flex-wrap: wrap; }
-  .cmd-input {
-    flex: 1; min-width: 260px;
-    background: rgba(7, 9, 15, 0.85); color: var(--text);
-    border: 1px solid var(--border); border-radius: 10px;
-    padding: 12px 14px; font-size: 0.96rem; outline: none;
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 960px) { .grid-2, .grid-4 { grid-template-columns: 1fr; } }
+
+  input[type="text"], input[type="number"], input[type="password"], select, textarea {
+    background: rgba(6,9,17,0.9); color: var(--text); border: 1px solid var(--border);
+    border-radius: 9px; padding: 9px 12px; font-size: 0.88rem; outline: none; width: 100%;
   }
-  .cmd-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(34,211,238,0.14); }
+  input:focus, select:focus, textarea:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(34,211,238,0.12); }
 
   button {
-    border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 15px; font-weight: 600; font-size: 0.86rem; cursor: pointer;
-    background: #172033; color: var(--text); transition: all 0.14s ease;
+    border: 1px solid var(--border); border-radius: 9px; padding: 9px 14px;
+    font-weight: 600; font-size: 0.84rem; cursor: pointer; background: #172033; color: var(--text);
+    transition: all 0.12s ease;
   }
-  button:hover { filter: brightness(1.14); transform: translateY(-1px); }
-  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  button:hover { filter: brightness(1.14); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn-primary { background: linear-gradient(135deg, #06b6d4, #6366f1); border: none; color: #fff; }
   .btn-voice { background: linear-gradient(135deg, #7c3aed, #ec4899); border: none; color: #fff; }
   .btn-stop { background: linear-gradient(135deg, #e11d48, #be123c); border: none; color: #fff; }
-  .btn-sm { padding: 6px 10px; font-size: 0.78rem; border-radius: 8px; }
+  .btn-sm { padding: 6px 10px; font-size: 0.77rem; }
 
-  .toggles { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 0.82rem; color: var(--muted); }
-  .toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 0.76rem; color: var(--muted); font-weight: 600; }
 
-  /* KPI Strip */
-  .kpis { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-  @media (max-width: 780px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
-  .kpi {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
-  }
-  .kpi .k-label { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
-  .kpi .k-val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; }
-  .k-cyan { color: var(--cyan); } .k-violet { color: var(--violet); }
-  .k-emerald { color: var(--emerald); } .k-amber { color: var(--amber); }
+  .kpi { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+  .kpi .k-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi .k-val { font-size: 1.45rem; font-weight: 800; margin-top: 3px; }
 
-  /* Timeline */
-  .timeline { display: flex; flex-direction: column; gap: 9px; max-height: 460px; overflow-y: auto; padding-right: 4px; }
-  .step-item {
-    background: rgba(7, 9, 15, 0.7); border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  .preset {
+    background: rgba(6,9,17,0.75); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; cursor: pointer; text-align: left;
   }
-  .step-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-  .badge {
-    font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 6px; text-transform: uppercase;
-  }
-  .b-d1 { background: rgba(34,211,238,0.16); color: var(--cyan); border: 1px solid rgba(34,211,238,0.35); }
-  .b-fast { background: rgba(167,139,250,0.16); color: var(--violet); border: 1px solid rgba(167,139,250,0.35); }
-  .b-smart { background: rgba(251,191,36,0.16); color: var(--amber); border: 1px solid rgba(251,191,36,0.35); }
+  .preset:hover { border-color: var(--cyan); }
+  .preset .p-title { font-weight: 700; font-size: 0.86rem; color: var(--text); }
+  .preset .p-sub { font-size: 0.76rem; color: var(--muted); margin-top: 2px; }
+
+  .timeline { display: flex; flex-direction: column; gap: 8px; max-height: 390px; overflow-y: auto; }
+  .step-item { background: rgba(6,9,17,0.75); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px; }
+  .badge { font-size: 0.69rem; font-weight: 700; padding: 2px 7px; border-radius: 6px; text-transform: uppercase; }
+  .b-d1 { background: rgba(34,211,238,0.16); color: var(--cyan); }
+  .b-fast { background: rgba(167,139,250,0.16); color: var(--violet); }
+  .b-smart { background: rgba(251,191,36,0.16); color: var(--amber); }
   .b-sys { background: rgba(148,163,184,0.16); color: var(--muted); }
   .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
   .muted { color: var(--muted); font-size: 0.78rem; }
 
-  /* UI-DSL & Elements */
-  pre.dsl {
-    background: rgba(7, 9, 15, 0.85); border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px 12px; max-height: 290px; overflow: auto; font-size: 0.78rem; line-height: 1.45;
-    color: #cbd5e1; white-space: pre-wrap;
-  }
+  pre.dsl { background: rgba(6,9,17,0.9); border: 1px solid var(--border); border-radius: 10px; padding: 10px; max-height: 300px; overflow: auto; font-size: 0.77rem; white-space: pre-wrap; color: #cbd5e1; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; }
 
-  /* Voice Studio */
-  .voice-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-  select {
-    background: rgba(7,9,15,0.85); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
-  }
-
-  /* Confirm Modal */
-  .modal-backdrop {
-    position: fixed; inset: 0; background: rgba(2,6,23,0.75); backdrop-filter: blur(6px);
-    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
-  }
+  .modal-backdrop { position: fixed; inset: 0; background: rgba(2,6,23,0.75); backdrop-filter: blur(6px); display: none; align-items: center; justify-content: center; z-index: 50; }
   .modal-backdrop.open { display: flex; }
-  .modal {
-    background: var(--panel-solid); border: 1px solid rgba(251,113,133,0.45);
-    border-radius: 16px; padding: 20px; max-width: 480px; width: 100%;
-    display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6);
-  }
+  .modal { background: var(--panel-solid); border: 1px solid rgba(251,113,133,0.45); border-radius: 16px; padding: 20px; max-width: 480px; width: 92%; display: flex; flex-direction: column; gap: 12px; }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span class="brand-dot"></span>
-    <span>Sky Crash</span>
-    <span class="muted" style="font-weight:400;">Wayland Mission Control</span>
+<aside>
+  <div class="brand"><span class="brand-dot"></span><span>Sky Crash Studio</span></div>
+  <nav>
+    <button class="nav-btn active" onclick="switchTab('mission', this)">⚡ Mission Control</button>
+    <button class="nav-btn" onclick="switchTab('screen', this)">🖥️ Screen &amp; Vision</button>
+    <button class="nav-btn" onclick="switchTab('voice', this)">🎙️ Voice Studio</button>
+    <button class="nav-btn" onclick="switchTab('settings', this)">⚙️ Endpoints &amp; Settings</button>
+    <button class="nav-btn" onclick="switchTab('runs', this)">📜 Runs &amp; Traces</button>
+  </nav>
+
+  <div class="side-health">
+    <div style="display:flex; justify-content:space-between; align-items:center; padding:0 4px;">
+      <span class="muted" style="font-weight:700; text-transform:uppercase; font-size:0.7rem;">Live Services</span>
+      <button class="btn-sm" onclick="refreshHealth()">Ping</button>
+    </div>
+    <div class="pill" id="p-d1"><span class="lhs"><span class="dot"></span>d1-omni</span><span class="mono" id="m-d1">--</span></div>
+    <div class="pill" id="p-qwen"><span class="lhs"><span class="dot"></span>Qwen4</span><span class="mono" id="m-qwen">--</span></div>
+    <div class="pill" id="p-asr"><span class="lhs"><span class="dot"></span>Cohere ASR</span><span class="mono" id="m-asr">--</span></div>
+    <div class="pill" id="p-tts"><span class="lhs"><span class="dot"></span>Pokka TTS</span><span class="mono" id="m-tts">--</span></div>
+    <div class="pill" id="p-ydo"><span class="lhs"><span class="dot"></span>ydotoold</span><span class="mono" id="m-ydo">--</span></div>
   </div>
-  <div class="pills" id="healthPills">
-    <span class="pill" id="p-d1"><span class="dot"></span>d1-omni :8030</span>
-    <span class="pill" id="p-qwen"><span class="dot"></span>Qwen4 :8002</span>
-    <span class="pill" id="p-asr"><span class="dot"></span>Cohere ASR :8010</span>
-    <span class="pill" id="p-tts"><span class="dot"></span>Pokka TTS :8020</span>
-    <span class="pill" id="p-ydo"><span class="dot"></span>ydotoold</span>
-    <button class="btn-sm" onclick="refreshHealth()">Refresh</button>
+</aside>
+
+<div class="workspace">
+  <div class="topbar">
+    <div id="topTitle" style="font-weight:700; font-size:0.98rem;">Mission Control</div>
+    <div class="row">
+      <span id="runStatus" class="muted">Idle</span>
+      <button class="btn-stop btn-sm" onclick="triggerStop()">EMERGENCY STOP</button>
+    </div>
   </div>
-</header>
 
-<main>
-  <!-- Command Bar -->
-  <section class="card cmd-wrap">
-    <div class="cmd-row">
-      <input id="goalInput" class="cmd-input" placeholder="Tell Sky Crash what to do on your desktop (e.g. Open Settings and enable Dark Mode)..." onkeydown="if(event.key==='Enter') startRun()" />
-      <button class="btn-voice" id="micBtn" onclick="listenVoice()">Mic (ASR)</button>
-      <button class="btn-primary" id="runBtn" onclick="startRun()">Launch</button>
-      <button class="btn-stop" onclick="triggerStop()">STOP</button>
-    </div>
-    <div class="toggles">
-      <label><input type="checkbox" id="optPlanFirst" /> Plan First (Qwen4 Tier 2)</label>
-      <label><input type="checkbox" id="optVision" /> Force Vision</label>
-      <label><input type="checkbox" id="optVoice" /> Voice Feedback (Pokka TTS)</label>
-      <label><input type="checkbox" id="optDestructive" /> Allow Destructive</label>
-      <span id="runStatus" class="muted" style="margin-left:auto;">Idle</span>
-    </div>
-  </section>
-
-  <!-- KPI Strip -->
-  <section class="kpis">
-    <div class="kpi"><div class="k-label">Tier 0 Reflex (d1-omni)</div><div class="k-val k-cyan" id="kpiD1">0</div></div>
-    <div class="kpi"><div class="k-label">Tier 1 Qwen4 Fast</div><div class="k-val k-violet" id="kpiFast">0</div></div>
-    <div class="kpi"><div class="k-label">Tier 2 Qwen4 Smart</div><div class="k-val k-amber" id="kpiSmart">0</div></div>
-    <div class="kpi"><div class="k-label">Total Steps</div><div class="k-val k-emerald" id="kpiTotal">0</div></div>
-  </section>
-
-  <!-- Left: Live 3-Tier Execution Stream -->
-  <section class="card">
-    <div class="card-title">
-      <span>Live 3-Tier Execution Stream</span>
-      <button class="btn-sm" onclick="clearTimeline()">Clear</button>
-    </div>
-    <div class="timeline" id="timeline">
-      <div class="muted">No steps yet. Enter a goal above or click Mic (ASR) to start.</div>
-    </div>
-  </section>
-
-  <!-- Right: AT-SPI2 Inspector + Voice Studio -->
-  <div style="display:flex; flex-direction:column; gap:16px;">
-    <section class="card">
-      <div class="card-title">
-        <span>AT-SPI2 UI-DSL v1 Inspector</span>
-        <button class="btn-sm" onclick="dumpUI()">Dump Active Window</button>
+  <div class="content">
+    <!-- TAB 1: MISSION CONTROL -->
+    <section class="tab active" id="tab-mission">
+      <div class="card">
+        <div class="row">
+          <input id="goalInput" type="text" style="flex:1;" placeholder="Enter a desktop goal (e.g. Open Settings and enable Dark Mode)..." onkeydown="if(event.key==='Enter') startRun()" />
+          <button class="btn-voice" id="micBtn" onclick="listenVoice()">🎙️ Speak</button>
+          <button class="btn-primary" id="runBtn" onclick="startRun()">Launch</button>
+        </div>
+        <div class="row muted">
+          <label><input type="checkbox" id="optPlanFirst" /> Plan First (Qwen4 Tier 2)</label>
+          <label><input type="checkbox" id="optVision" /> Force Vision</label>
+          <label><input type="checkbox" id="optVoice" /> Voice Feedback (Pokka TTS)</label>
+          <label><input type="checkbox" id="optDestructive" /> Allow Destructive</label>
+        </div>
       </div>
-      <div class="muted" id="uiMeta">Click "Dump Active Window" to inspect live Wayland AT-SPI2 elements.</div>
-      <pre class="dsl mono" id="uiDsl">Waiting for snapshot...</pre>
+
+      <div class="grid-4">
+        <div class="kpi"><div class="k-label">Tier 0 Reflex (d1-omni)</div><div class="k-val" style="color:var(--cyan);" id="kpiD1">0</div></div>
+        <div class="kpi"><div class="k-label">Tier 1 Qwen4 Fast</div><div class="k-val" style="color:var(--violet);" id="kpiFast">0</div></div>
+        <div class="kpi"><div class="k-label">Tier 2 Qwen4 Smart</div><div class="k-val" style="color:var(--amber);" id="kpiSmart">0</div></div>
+        <div class="kpi"><div class="k-label">Prefix Cache Hit</div><div class="k-val" style="color:var(--emerald);" id="kpiCache">0%</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>Quick Workflows</span></div>
+        <div class="grid-4">
+          <button class="preset" onclick="usePreset('Open Firefox and navigate to https://github.com/23wert234-cell/sky-crash')"><div class="p-title">Open GitHub Repo</div><div class="p-sub">Firefox → sky-crash</div></button>
+          <button class="preset" onclick="usePreset('Open System Settings and enable Dark Mode')"><div class="p-title">Toggle Dark Mode</div><div class="p-sub">System Settings UI</div></button>
+          <button class="preset" onclick="runCalibrate()"><div class="p-title">Calibrate Cursor</div><div class="p-sub">Verify ydotoold <=2px drift</div></button>
+          <button class="preset" onclick="switchTab('screen', document.querySelectorAll('.nav-btn')[1]); dumpUI();"><div class="p-title">Inspect Active Window</div><div class="p-sub">Live AT-SPI2 UI-DSL</div></button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Live 3-Tier Execution Stream</span>
+          <button class="btn-sm" onclick="clearTimeline()">Clear</button>
+        </div>
+        <div class="timeline" id="timeline">
+          <div class="muted">Ready. Launch a goal or click Speak to stream live d1-omni / Qwen4 steps here.</div>
+        </div>
+      </div>
     </section>
 
-    <section class="card">
-      <div class="card-title">
-        <span>Pokka 1.0 Voice Studio (:8020)</span>
-        <button class="btn-sm" onclick="loadVoices()">Load Voices</button>
+    <!-- TAB 2: SCREEN & VISION INSPECTOR -->
+    <section class="tab" id="tab-screen">
+      <div class="card">
+        <div class="card-title">
+          <span>Active Window AT-SPI2 &amp; Vision Fallback</span>
+          <div class="row">
+            <button class="btn-sm btn-primary" onclick="dumpUI()">Dump AT-SPI2 Tree</button>
+            <button class="btn-sm" onclick="captureVision()">Capture Vision Screenshot</button>
+          </div>
+        </div>
+        <div class="muted" id="uiMeta">Click "Dump AT-SPI2 Tree" to inspect interactive elements on your active Wayland window.</div>
+        <div class="grid-2">
+          <div>
+            <div class="muted" style="margin-bottom:6px; font-weight:700;">UI-DSL v1</div>
+            <pre class="dsl mono" id="uiDsl">Waiting for snapshot...</pre>
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:6px; font-weight:700;">Vision Fallback Preview (Set-of-Mark / Grid)</div>
+            <div id="visionBox" style="background:rgba(6,9,17,0.9); border:1px solid var(--border); border-radius:10px; min-height:220px; display:flex; align-items:center; justify-content:center; overflow:hidden;">
+              <span class="muted">No screenshot captured yet.</span>
+            </div>
+          </div>
+        </div>
+        <div style="max-height:260px; overflow:auto;">
+          <table>
+            <thead><tr><th>ID</th><th>Role</th><th>Label</th><th>Center</th><th>Flags</th></tr></thead>
+            <tbody id="elemTableBody"></tbody>
+          </table>
+        </div>
       </div>
-      <div class="voice-row">
-        <select id="voiceSelect"><option value="alloy">alloy (default)</option></select>
-        <input id="ttsText" class="cmd-input" style="min-width:140px; padding:8px 10px; font-size:0.84rem;" value="Sky Crash systems online." />
-        <button class="btn-sm btn-primary" onclick="testSpeak()">Speak</button>
+    </section>
+
+    <!-- TAB 3: VOICE STUDIO -->
+    <section class="tab" id="tab-voice">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>Pokka 1.0 Streaming TTS (:8020)</span><button class="btn-sm" onclick="loadVoices()">Refresh Voices</button></div>
+          <div class="field"><label>Voice</label><select id="voiceSelect"><option value="alloy">alloy</option></select></div>
+          <div class="field"><label>Test Speech Text</label><textarea id="ttsText" rows="3">Sky Crash systems online and ready on Wayland.</textarea></div>
+          <div class="row">
+            <button class="btn-primary" onclick="testSpeak()">Speak via PipeWire</button>
+            <span class="muted" id="ttsStatus">24 kHz mono PCM streaming</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title"><span>Zero-Shot Voice Cloning (Pokka 1.0)</span></div>
+          <div class="field"><label>New Voice Name</label><input id="cloneName" type="text" placeholder="e.g. jarvis" /></div>
+          <div class="field"><label>Local Clean ~5s WAV Clip Path</label><input id="clonePath" type="text" placeholder="/home/user/sample_5s.wav" /></div>
+          <div class="row">
+            <button class="btn-voice" onclick="cloneVoice()">Clone Voice</button>
+            <span class="muted" id="cloneStatus">Uses POST /v1/audio/voices/clone</span>
+          </div>
+        </div>
       </div>
-      <div class="muted" id="ttsStatus">Streams 24 kHz mono PCM directly to PipeWire.</div>
+    </section>
+
+    <!-- TAB 4: ENDPOINTS & SETTINGS EDITOR -->
+    <section class="tab" id="tab-settings">
+      <div class="card">
+        <div class="card-title">
+          <span>Live Endpoints &amp; Configuration Editor</span>
+          <div class="row">
+            <span class="muted mono" id="cfgPathLabel">config.toml</span>
+            <button class="btn-sm" onclick="loadConfig()">Reload</button>
+            <button class="btn-sm btn-primary" onclick="saveConfig()">Save &amp; Hot-Reload</button>
+          </div>
+        </div>
+        <div id="cfgMsg" class="muted">Edit any endpoint, model ID, reasoning effort, or threshold below and click Save.</div>
+
+        <div class="grid-2">
+          <div class="card" style="background:rgba(6,9,17,0.55);">
+            <div class="card-title"><span>Tier 0 — System 1 (d1-omni-600M)</span></div>
+            <div class="field"><label>Base URL</label><input id="c_d1_url" type="text" /></div>
+            <div class="field"><label>Model ID</label><input id="c_d1_model" type="text" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Media Field</label><select id="c_d1_media"><option value="files">files</option><option value="images">images</option></select></div>
+              <div class="field"><label>Click Target Threshold</label><input id="c_d1_thresh" type="number" step="0.01" /></div>
+            </div>
+          </div>
+
+          <div class="card" style="background:rgba(6,9,17,0.55);">
+            <div class="card-title"><span>Tier 1/2 — System 2 (Qwen4-35B-A3B)</span></div>
+            <div class="field"><label>Base URL</label><input id="c_q4_url" type="text" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Model ID</label><input id="c_q4_model" type="text" /></div>
+              <div class="field"><label>API Key</label><input id="c_q4_key" type="password" /></div>
+            </div>
+            <div class="grid-2">
+              <div class="field"><label>Fast Reasoning Effort</label><select id="c_q4_fast"><option value="none">none</option><option value="low">low</option></select></div>
+              <div class="field"><label>Smart Reasoning Effort</label><select id="c_q4_smart"><option value="high">high</option><option value="xhigh">xhigh</option></select></div>
+            </div>
+          </div>
+
+          <div class="card" style="background:rgba(6,9,17,0.55);">
+            <div class="card-title"><span>Audio — Cohere ASR &amp; Pokka TTS</span></div>
+            <div class="field"><label>ASR Base URL</label><input id="c_asr_url" type="text" /></div>
+            <div class="field"><label>ASR Model ID</label><input id="c_asr_model" type="text" /></div>
+            <div class="field"><label>TTS Base URL</label><input id="c_tts_url" type="text" /></div>
+            <div class="grid-2">
+              <div class="field"><label>TTS Model ID</label><input id="c_tts_model" type="text" /></div>
+              <div class="field"><label>Default Voice</label><input id="c_tts_voice" type="text" /></div>
+            </div>
+          </div>
+
+          <div class="card" style="background:rgba(6,9,17,0.55);">
+            <div class="card-title"><span>Safety, Hosts &amp; Actuation</span></div>
+            <div class="field"><label>Allowed Model Hosts (comma-separated)</label><input id="c_hosts" type="text" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Safety Policy</label><select id="c_policy"><option value="confirm_high">confirm_high</option><option value="auto">auto</option><option value="confirm_all">confirm_all</option></select></div>
+              <div class="field"><label>Compositor</label><select id="c_comp"><option value="auto">auto</option><option value="hyprland">hyprland</option><option value="kde_plasma">kde_plasma</option></select></div>
+            </div>
+            <div class="grid-2">
+              <div class="field"><label>ydotool Scale X</label><input id="c_sx" type="number" step="0.05" /></div>
+              <div class="field"><label>ydotool Scale Y</label><input id="c_sy" type="number" step="0.05" /></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: RUNS & TRACES -->
+    <section class="tab" id="tab-runs">
+      <div class="card">
+        <div class="card-title">
+          <span>Recent Automation Runs (JSONL Audit Traces)</span>
+          <button class="btn-sm" onclick="loadRuns()">Refresh Runs</button>
+        </div>
+        <div id="runsContainer" class="timeline"><div class="muted">Click Refresh Runs to load trace history.</div></div>
+      </div>
     </section>
   </div>
-</main>
+</div>
 
 <!-- High-Risk Confirmation Modal -->
 <div class="modal-backdrop" id="confirmModal">
   <div class="modal">
-    <div style="font-weight:700; color:var(--rose); font-size:1.05rem;">High-Risk Action Confirmation</div>
+    <div style="font-weight:800; color:var(--rose); font-size:1.05rem;">High-Risk Action Confirmation</div>
     <div class="mono" id="confirmAction"></div>
     <div class="muted" id="confirmReason"></div>
-    <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:8px;">
+    <div class="row" style="justify-content:flex-end; margin-top:6px;">
       <button class="btn-stop" onclick="sendConfirm(false, true)">Abort Run</button>
       <button onclick="sendConfirm(false, false)">Deny Step</button>
       <button class="btn-primary" onclick="sendConfirm(true, false)">Approve</button>
@@ -250,41 +359,126 @@
 </div>
 
 <script>
-let d1Count = 0, fastCount = 0, smartCount = 0, totalCount = 0;
+let d1Count = 0, fastCount = 0, smartCount = 0, totalPrompt = 0, totalCached = 0;
+let loadedConfig = null;
 
-function setPill(id, ok) {
+function switchTab(id, btn) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+  document.getElementById('tab-' + id).classList.add('active');
+  if (btn) btn.classList.add('active');
+  const titles = { mission: 'Mission Control', screen: 'Screen & Vision Inspector', voice: 'Voice Studio', settings: 'Endpoints & Settings', runs: 'Runs & Traces' };
+  document.getElementById('topTitle').textContent = titles[id] || id;
+  if (id === 'settings') loadConfig();
+  if (id === 'runs') loadRuns();
+}
+
+function setPill(id, mid, ok, ms) {
   const el = document.getElementById(id);
   el.classList.remove('ok', 'fail');
   el.classList.add(ok ? 'ok' : 'fail');
+  document.getElementById(mid).textContent = ok ? (ms !== undefined ? ms + 'ms' : 'OK') : 'OFF';
 }
 
 async function refreshHealth() {
   try {
-    const r = await fetch('/api/health');
-    const d = await r.json();
-    setPill('p-d1', d.d1_omni);
-    setPill('p-qwen', d.qwen4);
-    setPill('p-asr', d.asr);
-    setPill('p-tts', d.tts);
-    setPill('p-ydo', d.ydotoold);
+    const d = await (await fetch('/api/health')).json();
+    setPill('p-d1', 'm-d1', d.d1_omni, d.d1_ms);
+    setPill('p-qwen', 'm-qwen', d.qwen4, d.qwen4_ms);
+    setPill('p-asr', 'm-asr', d.asr, d.asr_ms);
+    setPill('p-tts', 'm-tts', d.tts, d.tts_ms);
+    setPill('p-ydo', 'm-ydo', d.ydotoold);
   } catch (e) { console.error(e); }
+}
+
+function usePreset(goal) {
+  document.getElementById('goalInput').value = goal;
+  startRun();
+}
+
+async function runCalibrate() {
+  const d = await (await fetch('/api/calibrate', { method: 'POST' })).json();
+  addEventCard('sys', 'CALIBRATE', d.ok ? `Target=${JSON.stringify(d.target)} Actual=${JSON.stringify(d.actual)}` : d.error, '');
+}
+
+async function loadConfig() {
+  const d = await (await fetch('/api/config')).json();
+  loadedConfig = d.config;
+  document.getElementById('cfgPathLabel').textContent = d.config_path;
+  document.getElementById('c_d1_url').value = loadedConfig.models.d1_omni.base_url;
+  document.getElementById('c_d1_model').value = loadedConfig.models.d1_omni.model;
+  document.getElementById('c_d1_media').value = loadedConfig.models.d1_omni.media_field;
+  document.getElementById('c_d1_thresh').value = loadedConfig.models.d1_omni.click_target_threshold;
+  document.getElementById('c_q4_url').value = loadedConfig.models.qwen4.base_url;
+  document.getElementById('c_q4_model').value = loadedConfig.models.qwen4.model;
+  document.getElementById('c_q4_key').value = loadedConfig.models.qwen4.api_key;
+  document.getElementById('c_q4_fast').value = loadedConfig.models.qwen4.fast_reasoning_effort;
+  document.getElementById('c_q4_smart').value = loadedConfig.models.qwen4.smart_reasoning_effort;
+  document.getElementById('c_asr_url').value = loadedConfig.audio.asr.base_url;
+  document.getElementById('c_asr_model').value = loadedConfig.audio.asr.model;
+  document.getElementById('c_tts_url').value = loadedConfig.audio.tts.base_url;
+  document.getElementById('c_tts_model').value = loadedConfig.audio.tts.model;
+  document.getElementById('c_tts_voice').value = loadedConfig.audio.tts.voice;
+  document.getElementById('c_hosts').value = (loadedConfig.security.allowed_model_hosts || []).join(', ');
+  document.getElementById('c_policy').value = loadedConfig.security.policy;
+  document.getElementById('c_comp').value = loadedConfig.general.compositor;
+  document.getElementById('c_sx').value = loadedConfig.actuation.scale_x;
+  document.getElementById('c_sy').value = loadedConfig.actuation.scale_y;
+}
+
+async function saveConfig() {
+  if (!loadedConfig) await loadConfig();
+  loadedConfig.models.d1_omni.base_url = document.getElementById('c_d1_url').value.trim();
+  loadedConfig.models.d1_omni.model = document.getElementById('c_d1_model').value.trim();
+  loadedConfig.models.d1_omni.media_field = document.getElementById('c_d1_media').value;
+  loadedConfig.models.d1_omni.click_target_threshold = parseFloat(document.getElementById('c_d1_thresh').value) || 0.78;
+  loadedConfig.models.qwen4.base_url = document.getElementById('c_q4_url').value.trim();
+  loadedConfig.models.qwen4.model = document.getElementById('c_q4_model').value.trim();
+  loadedConfig.models.qwen4.api_key = document.getElementById('c_q4_key').value;
+  loadedConfig.models.qwen4.fast_reasoning_effort = document.getElementById('c_q4_fast').value;
+  loadedConfig.models.qwen4.smart_reasoning_effort = document.getElementById('c_q4_smart').value;
+  loadedConfig.audio.asr.base_url = document.getElementById('c_asr_url').value.trim();
+  loadedConfig.audio.asr.model = document.getElementById('c_asr_model').value.trim();
+  loadedConfig.audio.tts.base_url = document.getElementById('c_tts_url').value.trim();
+  loadedConfig.audio.tts.model = document.getElementById('c_tts_model').value.trim();
+  loadedConfig.audio.tts.voice = document.getElementById('c_tts_voice').value.trim();
+  loadedConfig.security.allowed_model_hosts = document.getElementById('c_hosts').value.split(',').map(s => s.trim()).filter(Boolean);
+  loadedConfig.security.policy = document.getElementById('c_policy').value;
+  loadedConfig.general.compositor = document.getElementById('c_comp').value;
+  loadedConfig.actuation.scale_x = parseFloat(document.getElementById('c_sx').value) || 1.0;
+  loadedConfig.actuation.scale_y = parseFloat(document.getElementById('c_sy').value) || 1.0;
+
+  const r = await fetch('/api/config', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(loadedConfig)
+  });
+  const res = await r.json();
+  document.getElementById('cfgMsg').textContent = res.ok
+    ? `Saved & hot-reloaded to ${res.saved_to}! Pinging services...`
+    : `Error: ${res.error}`;
+  if (res.ok) refreshHealth();
 }
 
 async function dumpUI() {
   document.getElementById('uiMeta').textContent = 'Querying compositor + AT-SPI2...';
-  try {
-    const r = await fetch('/api/dump-ui');
-    const d = await r.json();
-    if (d.error) {
-      document.getElementById('uiMeta').textContent = 'Error: ' + d.error;
-      return;
-    }
-    document.getElementById('uiMeta').textContent =
-      `app=${d.window.app_class} · elements=${d.elements.length} · a11y=${d.a11y_available} · ${d.extract_ms}ms · space=${d.coord_space}`;
-    document.getElementById('uiDsl').textContent = d.ui_dsl || '(empty)';
-  } catch (e) {
-    document.getElementById('uiMeta').textContent = 'Failed: ' + e;
+  const d = await (await fetch('/api/dump-ui')).json();
+  if (d.error) { document.getElementById('uiMeta').textContent = 'Error: ' + d.error; return; }
+  document.getElementById('uiMeta').textContent = `app=${d.window.app_class} · elements=${d.elements.length} · a11y=${d.a11y_available} · ${d.extract_ms}ms · ${d.coord_space}`;
+  document.getElementById('uiDsl').textContent = d.ui_dsl || '(empty)';
+  const tb = document.getElementById('elemTableBody');
+  tb.innerHTML = '';
+  for (const el of (d.elements || [])) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td class="mono">${el.id}</td><td><span class="badge b-d1">${el.role}</span></td><td>${el.label}</td><td class="mono">@${el.cx},${el.cy}</td><td class="muted">${(el.flags||[]).join(',')}</td>`;
+    tb.appendChild(tr);
   }
+}
+
+async function captureVision() {
+  document.getElementById('visionBox').innerHTML = '<span class="muted">Capturing screenshot...</span>';
+  const d = await (await fetch('/api/vision-capture', { method: 'POST' })).json();
+  if (!d.ok) { document.getElementById('visionBox').innerHTML = `<span class="muted">Error: ${d.error}</span>`; return; }
+  document.getElementById('visionBox').innerHTML = `<img src="${d.data_uri}" style="max-width:100%; max-height:300px; display:block;" title="${d.scaled_width}x${d.scaled_height} (${d.capture_ms}ms)" />`;
 }
 
 async function startRun() {
@@ -293,22 +487,16 @@ async function startRun() {
   document.getElementById('runBtn').disabled = true;
   document.getElementById('runStatus').textContent = 'Running...';
   addEventCard('sys', 'RUN START', goal, '');
-  try {
-    await fetch('/api/run', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({
-        goal,
-        plan_first: document.getElementById('optPlanFirst').checked,
-        vision: document.getElementById('optVision').checked,
-        voice: document.getElementById('optVoice').checked,
-        allow_destructive: document.getElementById('optDestructive').checked
-      })
-    });
-  } catch (e) {
-    addEventCard('sys', 'ERROR', String(e), '');
-    document.getElementById('runBtn').disabled = false;
-  }
+  await fetch('/api/run', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      goal,
+      plan_first: document.getElementById('optPlanFirst').checked,
+      vision: document.getElementById('optVision').checked,
+      voice: document.getElementById('optVoice').checked,
+      allow_destructive: document.getElementById('optDestructive').checked
+    })
+  });
 }
 
 async function triggerStop() {
@@ -321,30 +509,23 @@ async function listenVoice() {
   const btn = document.getElementById('micBtn');
   btn.disabled = true; btn.textContent = 'Listening...';
   try {
-    const r = await fetch('/api/voice/listen', { method: 'POST' });
-    const d = await r.json();
+    const d = await (await fetch('/api/voice/listen', { method: 'POST' })).json();
     if (d.transcript) {
       document.getElementById('goalInput').value = d.transcript;
       addEventCard('d1', 'COHERE ASR', d.transcript, 'Captured from PipeWire');
-    } else if (d.error) {
-      addEventCard('sys', 'ASR WARN', d.error, '');
-    }
-  } finally {
-    btn.disabled = false; btn.textContent = 'Mic (ASR)';
-  }
+    } else if (d.error) addEventCard('sys', 'ASR WARN', d.error, '');
+  } finally { btn.disabled = false; btn.textContent = '🎙️ Speak'; }
 }
 
 async function loadVoices() {
-  const r = await fetch('/api/voices');
-  const d = await r.json();
+  const d = await (await fetch('/api/voices')).json();
   const sel = document.getElementById('voiceSelect');
   const list = Array.isArray(d) ? d : (d.voices || []);
   if (list.length) {
     sel.innerHTML = '';
     for (const v of list) {
       const name = typeof v === 'string' ? v : (v.id || v.name || 'alloy');
-      const opt = document.createElement('option');
-      opt.value = name; opt.textContent = name;
+      const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
       sel.appendChild(opt);
     }
     document.getElementById('ttsStatus').textContent = `Loaded ${list.length} Pokka voices.`;
@@ -354,28 +535,42 @@ async function loadVoices() {
 async function testSpeak() {
   const text = document.getElementById('ttsText').value.trim();
   const voice = document.getElementById('voiceSelect').value;
-  document.getElementById('ttsStatus').textContent = 'Streaming to PipeWire...';
-  const r = await fetch('/api/tts/test', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ text, voice })
-  });
-  const d = await r.json();
+  document.getElementById('ttsStatus').textContent = 'Streaming...';
+  const d = await (await fetch('/api/tts/test', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ text, voice }) })).json();
   document.getElementById('ttsStatus').textContent = d.ok ? 'Spoke successfully.' : ('Error: ' + d.error);
+}
+
+async function cloneVoice() {
+  const name = document.getElementById('cloneName').value.trim();
+  const clip_path = document.getElementById('clonePath').value.trim();
+  if (!name || !clip_path) return;
+  document.getElementById('cloneStatus').textContent = 'Uploading clip to Pokka...';
+  const d = await (await fetch('/api/voices/clone', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name, clip_path }) })).json();
+  document.getElementById('cloneStatus').textContent = d.ok ? `Cloned voice "${name}"!` : ('Error: ' + d.error);
+  if (d.ok) loadVoices();
+}
+
+async function loadRuns() {
+  const d = await (await fetch('/api/runs')).json();
+  const box = document.getElementById('runsContainer');
+  box.innerHTML = '';
+  if (!d.runs || !d.runs.length) { box.innerHTML = '<div class="muted">No saved JSONL runs yet.</div>'; return; }
+  for (const r of d.runs) {
+    const div = document.createElement('div');
+    div.className = 'step-item';
+    div.innerHTML = `<div class="row" style="justify-content:space-between;"><span class="mono" style="font-weight:700;">${r.run_id}</span><span class="badge b-d1">${r.steps} steps</span></div>`;
+    box.appendChild(div);
+  }
 }
 
 async function sendConfirm(approved, abort_run) {
   document.getElementById('confirmModal').classList.remove('open');
-  await fetch('/api/confirm', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({ approved, abort_run })
-  });
+  await fetch('/api/confirm', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ approved, abort_run }) });
 }
 
 function clearTimeline() {
   document.getElementById('timeline').innerHTML = '';
-  d1Count = fastCount = smartCount = totalCount = 0;
+  d1Count = fastCount = smartCount = totalPrompt = totalCached = 0;
   updateKpis();
 }
 
@@ -383,7 +578,8 @@ function updateKpis() {
   document.getElementById('kpiD1').textContent = d1Count;
   document.getElementById('kpiFast').textContent = fastCount;
   document.getElementById('kpiSmart').textContent = smartCount;
-  document.getElementById('kpiTotal').textContent = totalCount;
+  const pct = totalPrompt > 0 ? Math.round((totalCached / totalPrompt) * 100) : 0;
+  document.getElementById('kpiCache').textContent = pct + '%';
 }
 
 function addEventCard(kind, badgeText, mainText, metaText) {
@@ -392,28 +588,23 @@ function addEventCard(kind, badgeText, mainText, metaText) {
   const cls = kind === 'd1' ? 'b-d1' : kind === 'fast' ? 'b-fast' : kind === 'smart' ? 'b-smart' : 'b-sys';
   const div = document.createElement('div');
   div.className = 'step-item';
-  div.innerHTML = `<div class="step-top"><span class="badge ${cls}">${badgeText}</span><span class="muted">${metaText}</span></div><div class="mono">${mainText}</div>`;
+  div.innerHTML = `<div class="row" style="justify-content:space-between;"><span class="badge ${cls}">${badgeText}</span><span class="muted">${metaText}</span></div><div class="mono">${mainText}</div>`;
   tl.prepend(div);
 }
 
-// Connect SSE stream
 const ev = new EventSource('/api/events');
 ev.onmessage = (msg) => {
   try {
     const data = JSON.parse(msg.data);
     if (data.type === 'step') {
-      totalCount++;
       let kind = 'd1';
       if (data.tier === 'd1_omni') { d1Count++; kind = 'd1'; }
       else if (data.tier === 'qwen4_fast') { fastCount++; kind = 'fast'; }
       else { smartCount++; kind = 'smart'; }
+      totalPrompt += (data.prompt_tokens || 0);
+      totalCached += (data.cached_tokens || 0);
       updateKpis();
-      addEventCard(
-        kind,
-        `Step ${data.step} · ${data.tier}`,
-        `${data.action_summary} → ${data.result}`,
-        `${data.diff_summary} · infer ${data.infer_ms}ms · cache ${data.cached_tokens} tok`
-      );
+      addEventCard(kind, `Step ${data.step} · ${data.tier}`, `${data.action_summary} → ${data.result}`, `${data.diff_summary} · infer ${data.infer_ms}ms · act ${data.act_ms}ms`);
     } else if (data.type === 'run_finished') {
       document.getElementById('runBtn').disabled = false;
       document.getElementById('runStatus').textContent = `${data.status}: ${data.summary}`;

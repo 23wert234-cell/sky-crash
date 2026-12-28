@@ -59,12 +59,14 @@ pub enum Commands {
         #[command(subcommand)]
         action: VoicesAction,
     },
-    /// Launch the embedded real-time Mission Control Web UI
+    /// Launch the standalone Sky Crash Studio App Window (auto-opens frameless desktop window)
     Ui {
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 8765)]
         port: u16,
+        #[arg(long, help = "Do not auto-open the desktop app window")]
+        no_open: bool,
     },
     /// Trigger emergency stop sentinel file immediately
     Stop,
@@ -100,7 +102,13 @@ pub async fn run_cli() -> Result<()> {
             allow_destructive,
         } => cmd_run(&cfg, &goal, plan_first, vision, voice, allow_destructive).await,
         Commands::Voice { plan_first } => cmd_voice(&cfg, plan_first).await,
-        Commands::Ui { host, port } => crate::ui::server::serve_ui(cfg, &host, port).await,
+        Commands::Ui {
+            host,
+            port,
+            no_open,
+        } => {
+            crate::ui::server::serve_ui(cfg, cli.config, &host, port, !no_open).await
+        }
         Commands::Stop => unreachable!(),
     }
 }

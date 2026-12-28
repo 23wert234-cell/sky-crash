@@ -337,6 +337,7 @@ pub struct Orchestrator {
     confirm_gate: ConfirmationGate,
     killswitch: Arc<KillSwitch>,
     logger: Option<TraceLogger>,
+    event_tx: Option<tokio::sync::broadcast::Sender<String>>,
 }
 
 impl Orchestrator {
@@ -357,7 +358,13 @@ impl Orchestrator {
             confirm_gate,
             killswitch,
             logger,
+            event_tx: None,
         }
+    }
+
+    pub fn with_event_tx(mut self, tx: tokio::sync::broadcast::Sender<String>) -> Self {
+        self.event_tx = Some(tx);
+        self
     }
 
     pub async fn run(&mut self, goal: &str, opts: RunOptions) -> Result<RunResult> {
@@ -851,6 +858,25 @@ impl Orchestrator {
             subgoal_steps += 1;
 
             recent_keys.push((action.tool.clone(), action.args.to_string()));
+            if let Some(ref tx) = self.event_tx {
+                let _ = tx.send(
+                    json!({
+                        "type": "step",
+                        "step": step,
+                        "tier": tier,
+                        "action_summary": act_summary,
+                        "result": result_str,
+                        "diff_summary": diff.to_compact_string(),
+                        "infer_ms": usage.latency_ms,
+                        "cached_tokens": usage.cached_tokens,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "act_ms": act_ms,
+                        "settle_ms": settle_ms,
+                        "vision_used": vision_used
+                    })
+                    .to_string(),
+                );
+            }
             action_log.push(ActionLogEntry {
                 step,
                 tier,
