@@ -37,6 +37,12 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 
 const INDEX_HTML: &str = include_str!("index.html");
+const HUD_HTML: &str = include_str!("hud.html");
+
+const HUD_WIDTH: i32 = 580;
+const HUD_HEIGHT_COMPACT: i32 = 76;
+const HUD_HEIGHT_EXPANDED: i32 = 490;
+const HUD_TOP_MARGIN: i32 = 14;
 
 #[derive(Clone)]
 struct UiState {
@@ -101,20 +107,129 @@ struct CloneVoiceRequest {
     clip_path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct HudResizeRequest {
+    expanded: bool,
+}
+
+/// Apply compositor-native always-on-top, pinned, borderless top-center placement for `Sky Crash HUD`.
+pub async fn configure_hud_overlay(expanded: bool) {
+    let h = if expanded {
+        HUD_HEIGHT_EXPANDED
+    } else {
+        HUD_HEIGHT_COMPACT
+    };
+
+    // Hyprland: register runtime window rules + live resize if already open
+    if std::env::var("HYPRLAND_INSTANCE_SIGNATURE")
+        .map(|s| !s.is_empty())
+        .unwrap_or(false)
+    {
+        let rules = [
+            "float, title:^(Sky Crash HUD)$".to_string(),
+            "pin, title:^(Sky Crash HUD)$".to_string(),
+            "noborder, title:^(Sky Crash HUD)$".to_string(),
+            format!("size {HUD_WIDTH} {h}, title:^(Sky Crash HUD)$"),
+            format!(
+                "move 50%-{} {HUD_TOP_MARGIN}, title:^(Sky Crash HUD)$",
+                HUD_WIDTH / 2
+            ),
+        ];
+        for r in rules {
+            let _ = Command::new("hyprctl")
+                .args(["keyword", "windowrulev2", &r])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+        let _ = Command::new("hyprctl")
+            .args([
+                "dispatch",
+                "resizewindowpixel",
+                &format!("exact {HUD_WIDTH} {h},title:^(Sky Crash HUD)$"),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        return;
+    }
+
+    // KDE Plasma 6: KWin Scripting D-Bus (keepAbove + onAllDesktops + noBorder + top-center)
+    let xdg = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_lowercase();
+    if xdg.contains("kde") || std::env::var("KDE_FULL_SESSION").as_deref() == Ok("true") {
+        let js = format!(
+            r#"(function () {{
+    var list = workspace.windowList();
+    for (var i = 0; i < list.length; i++) {{
+        var w = list[i];
+        if (String(w.caption || "").indexOf("Sky Crash HUD") !== -1) {{
+            w.keepAbove = true;
+            w.onAllDesktops = true;
+            w.noBorder = true;
+            var out = w.output ? w.output.geometry : {{ x: 0, y: 0, width: 1920, height: 1080 }};
+            var gx = Math.round(out.x + (out.width - {HUD_WIDTH}) / 2);
+            w.frameGeometry = {{ x: gx, y: out.y + {HUD_TOP_MARGIN}, width: {HUD_WIDTH}, height: {h} }};
+            break;
+        }}
+    }}
+}})();"#
+        );
+        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
+        let path = PathBuf::from(dir).join("skycrash_kwin_hud.js");
+        if tokio::fs::write(&path, js).await.is_ok() {
+            if let Ok(conn) = zbus::Connection::session().await {
+                if let Ok(scripting) = zbus::Proxy::new(
+                    &conn,
+                    "org.kde.KWin",
+                    "/Scripting",
+                    "org.kde.kwin.Scripting",
+                )
+                .await
+                {
+                    let p_str = path.to_string_lossy().to_string();
+                    if let Ok(id) = scripting
+                        .call::<_, _, i32>("loadScript", &(p_str.as_str(), "skycrash_hud"))
+                        .await
+                    {
+                        let obj = format!("/Scripting/Script{id}");
+                        if let Ok(sp) = zbus::Proxy::new(
+                            &conn,
+                            "org.kde.KWin",
+                            obj.as_str(),
+                            "org.kde.kwin.Script",
+                        )
+                        .await
+                        {
+                            let _: Result<(), _> = sp.call("run", &()).await;
+                        }
+                        let _: Result<bool, _> =
+                            scripting.call("unloadScript", &("skycrash_hud",)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Launch a frameless native-feeling desktop app window pointing at `url`.
-pub async fn launch_app_window(url: &str) {
+pub async fn launch_app_window(url: &str, width: i32, height: i32) {
     let app_arg = format!("--app={url}");
+    let size_arg = format!("--window-size={width},{height}");
     let candidates = [
-        ("chromium", vec![app_arg.as_str(), "--window-size=1360,880"]),
-        ("google-chrome", vec![app_arg.as_str(), "--window-size=1360,880"]),
-        ("brave", vec![app_arg.as_str(), "--window-size=1360,880"]),
-        ("brave-browser", vec![app_arg.as_str(), "--window-size=1360,880"]),
-        ("vivaldi", vec![app_arg.as_str(), "--window-size=1360,880"]),
-        ("microsoft-edge", vec![app_arg.as_str(), "--window-size=1360,880"]),
+        "chromium",
+        "google-chrome",
+        "brave",
+        "brave-browser",
+        "vivaldi",
+        "microsoft-edge",
     ];
-    for (bin, args) in candidates {
+    for bin in candidates {
         if Command::new(bin)
-            .args(&args)
+            .args([app_arg.as_str(), size_arg.as_str()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -138,6 +253,7 @@ pub async fn serve_ui(
     host: &str,
     port: u16,
     open_window: bool,
+    hud_mode: bool,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)
@@ -153,13 +269,29 @@ pub async fn serve_ui(
         pending_confirm: Arc::new(Mutex::new(None)),
     };
 
-    let url = format!("http://{addr}");
-    println!("Sky Crash App Studio running at {url}");
+    let url = if hud_mode {
+        format!("http://{addr}/hud")
+    } else {
+        format!("http://{addr}")
+    };
+    println!(
+        "Sky Crash {} running at {url}",
+        if hud_mode { "Floating HUD" } else { "App Studio" }
+    );
     if open_window {
         let u = url.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-            launch_app_window(&u).await;
+            if hud_mode {
+                configure_hud_overlay(false).await;
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                launch_app_window(&u, HUD_WIDTH, HUD_HEIGHT_COMPACT).await;
+                // Re-apply KWin keepAbove/position once window maps
+                tokio::time::sleep(std::time::Duration::from_millis(650)).await;
+                configure_hud_overlay(false).await;
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                launch_app_window(&u, 1360, 880).await;
+            }
         });
     }
 
@@ -232,6 +364,22 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
                 INDEX_HTML.as_bytes(),
             )
             .await?;
+        }
+        ("GET", "/hud") => {
+            send_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                HUD_HTML.as_bytes(),
+            )
+            .await?;
+        }
+        ("POST", "/api/hud/resize") => {
+            let expanded = serde_json::from_str::<HudResizeRequest>(&body)
+                .map(|r| r.expanded)
+                .unwrap_or(false);
+            configure_hud_overlay(expanded).await;
+            send_json(&mut stream, "200 OK", &json!({"ok": true, "expanded": expanded})).await?;
         }
         ("GET", "/api/events") => {
             let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n\r\n";
@@ -618,5 +766,7 @@ mod tests {
         assert!(INDEX_HTML.contains("/api/vision-capture"));
         assert!(INDEX_HTML.contains("/api/runs"));
         assert!(INDEX_HTML.contains("Endpoints &amp; Settings"));
+        assert!(HUD_HTML.contains("Sky Crash HUD"));
+        assert!(HUD_HTML.contains("/api/hud/resize"));
     }
 }

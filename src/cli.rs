@@ -59,6 +59,15 @@ pub enum Commands {
         #[command(subcommand)]
         action: VoicesAction,
     },
+    /// Launch the Skydive/OpenSky-style floating top-center HUD pill (always-on-top overlay)
+    Hud {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8765)]
+        port: u16,
+        #[arg(long, help = "Do not auto-open the floating HUD window")]
+        no_open: bool,
+    },
     /// Launch the standalone Sky Crash Studio App Window (auto-opens frameless desktop window)
     Ui {
         #[arg(long, default_value = "127.0.0.1")]
@@ -102,12 +111,19 @@ pub async fn run_cli() -> Result<()> {
             allow_destructive,
         } => cmd_run(&cfg, &goal, plan_first, vision, voice, allow_destructive).await,
         Commands::Voice { plan_first } => cmd_voice(&cfg, plan_first).await,
+        Commands::Hud {
+            host,
+            port,
+            no_open,
+        } => {
+            crate::ui::server::serve_ui(cfg, cli.config, &host, port, !no_open, true).await
+        }
         Commands::Ui {
             host,
             port,
             no_open,
         } => {
-            crate::ui::server::serve_ui(cfg, cli.config, &host, port, !no_open).await
+            crate::ui::server::serve_ui(cfg, cli.config, &host, port, !no_open, false).await
         }
         Commands::Stop => unreachable!(),
     }
