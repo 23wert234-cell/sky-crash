@@ -23,6 +23,7 @@ use crate::perception::vision::capture_window_vision;
 use crate::safety::confirm::{ConfirmationGate, VoiceConfirmHook};
 use crate::safety::killswitch::KillSwitch;
 use crate::telemetry::TraceLogger;
+use crate::ui::layer_hud::{run_native_layer_hud, HudCommand};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -354,15 +355,13 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
+    // Strip HyDE window borders, drop shadows, and lock pill rounding via top-level `setprop`
     let mut batch = Vec::new();
     if !is_pinned {
         batch.push(format!("dispatch pin {sel}"));
     }
-    // Strip HyDE window borders, drop shadows, and lock pill rounding directly on the window
-    batch.push(format!("dispatch setprop {sel} border_size 0"));
-    batch.push(format!("dispatch setprop {sel} noborder 1"));
-    batch.push(format!("dispatch setprop {sel} noshadow 1"));
-    batch.push(format!("dispatch setprop {sel} rounding 14"));
+    batch.push(format!("setprop {sel} border_size 0"));
+    batch.push(format!("setprop {sel} rounding 14"));
     batch.push(format!(
         "dispatch resizewindowpixel exact {HUD_WIDTH} {height},{sel}"
     ));
@@ -539,27 +538,30 @@ pub async fn serve_ui(
     hud_mode: bool,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
+    let console_url = format!("http://{addr}");
     let url = if hud_mode {
         format!("http://{addr}/hud")
     } else {
-        format!("http://{addr}")
+        console_url.clone()
     };
 
-    // Single-instance check: if Sky Crash server is already running on this port,
-    // simply open/focus the HUD or Console window and exit cleanly (ideal for app launcher clicks!).
-    if TcpStream::connect(&addr).await.is_ok() {
-        if open_window {
-            if hud_mode {
-                configure_hud_overlay(false, false).await;
-                if !enforce_hyprland_hud_by_address(HUD_HEIGHT_COMPACT).await {
-                    launch_app_window(&url, HUD_WIDTH, HUD_HEIGHT_COMPACT, true).await;
-                    configure_hud_overlay(false, true).await;
-                }
-            } else {
-                launch_app_window(&url, 1360, 880, false).await;
+    // Single-instance check:
+    // - For `sky-crash ui`: if server is already running, just open the Carbon Console window!
+    // - For `sky-crash hud`: if an older server is running, ask it to shut down cleanly so the
+    //   fresh native Wayland layer-shell HUD takes over cleanly.
+    if let Ok(mut existing) = TcpStream::connect(&addr).await {
+        if !hud_mode {
+            if open_window {
+                launch_app_window(&console_url, 1360, 880, false).await;
             }
+            return Ok(());
         }
-        return Ok(());
+        // Gracefully ask previous instance to yield port 8765 (if supported)
+        let _ = existing
+            .write_all(b"POST /api/shutdown HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        drop(existing);
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
     }
 
     let listener = TcpListener::bind(&addr)
@@ -576,7 +578,7 @@ pub async fn serve_ui(
     });
     let (events_tx, _) = broadcast::channel(256);
     let state = UiState {
-        cfg: Arc::new(RwLock::new(cfg)),
+        cfg: Arc::new(RwLock::new(cfg.clone())),
         config_path: resolved_cfg_path,
         events_tx,
         pending_confirm: Arc::new(Mutex::new(None)),
@@ -586,19 +588,173 @@ pub async fn serve_ui(
         "Sky Crash {} running at {url}",
         if hud_mode { "Floating HUD" } else { "Carbon Console" }
     );
-    if open_window {
-        let u = url.clone();
+
+    if open_window && hud_mode {
+        // Primary path on Wayland (Hyprland / HyDE / KDE Plasma 6):
+        // TRUE native `zwlr_layer_shell_v1` `LAYER_OVERLAY` floating carbon-fiber pill!
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<HudCommand>();
+        let ev_rx = state.events_tx.subscribe();
+        let qwen_model = cfg.models.qwen4.model.clone();
+
+        let (native_ready_tx, native_ready_rx) = oneshot::channel::<Result<()>>();
+        let hud_handle = std::thread::Builder::new()
+            .name("sky-crash-layer-hud".to_string())
+            .spawn(move || {
+                // Attempt native Wayland layer-shell HUD; notify caller if unsupported
+                match crate::ui::wayland_proto::wayland_socket_path() {
+                    Ok(_) => {
+                        let _ = native_ready_tx.send(Ok(()));
+                        run_native_layer_hud(qwen_model, cmd_tx, ev_rx)
+                    }
+                    Err(e) => {
+                        let _ = native_ready_tx.send(Err(e));
+                        Ok(())
+                    }
+                }
+            })
+            .ok();
+
+        let has_wayland = native_ready_rx.await.ok().and_then(|r| r.ok()).is_some();
+
+        // Dispatch commands from the native Wayland HUD thread into async Sky Crash runtime
+        let cmd_state = state.clone();
+        let cmd_console_url = console_url.clone();
         tokio::spawn(async move {
-            if hud_mode {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    HudCommand::RunGoal { goal, vision } => {
+                        let _ = cmd_state
+                            .events_tx
+                            .send(json!({"type": "run_started", "goal": goal}).to_string());
+                        let st = cmd_state.clone();
+                        tokio::spawn(async move {
+                            run_goal_for_ui(
+                                st,
+                                RunRequest {
+                                    goal,
+                                    plan_first: false,
+                                    vision,
+                                    voice: false,
+                                    allow_destructive: false,
+                                },
+                            )
+                            .await;
+                        });
+                    }
+                    HudCommand::ListenVoice { vision } => {
+                        let st = cmd_state.clone();
+                        tokio::spawn(async move {
+                            let _ = st.events_tx.send(json!({"type": "listening"}).to_string());
+                            let cfg_snap = st.cfg.read().await.clone();
+                            let transcript = match (
+                                CohereASRClient::new(cfg_snap.audio.asr.clone()),
+                                PokkaTTSClient::new(cfg_snap.audio.tts.clone()),
+                                D1OmniClient::new(cfg_snap.models.d1_omni.clone()),
+                            ) {
+                                (Ok(asr), Ok(tts), Ok(d1)) => {
+                                    let vc = VoiceController::new(
+                                        asr,
+                                        tts,
+                                        d1,
+                                        cfg_snap.audio.asr.clone(),
+                                        cfg_snap.audio.tts.clone(),
+                                    );
+                                    match vc.listen_for_goal().await {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            let _ = st.events_tx.send(
+                                                json!({"type": "error", "message": e.to_string()})
+                                                    .to_string(),
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(goal) = transcript.filter(|s| !s.trim().is_empty()) {
+                                let _ = st.events_tx.send(
+                                    json!({"type": "transcript", "text": goal}).to_string(),
+                                );
+                                let _ = st.events_tx.send(
+                                    json!({"type": "run_started", "goal": goal}).to_string(),
+                                );
+                                run_goal_for_ui(
+                                    st,
+                                    RunRequest {
+                                        goal,
+                                        plan_first: false,
+                                        vision,
+                                        voice: true,
+                                        allow_destructive: false,
+                                    },
+                                )
+                                .await;
+                            } else {
+                                let _ = st
+                                    .events_tx
+                                    .send(json!({"type": "transcript", "text": ""}).to_string());
+                            }
+                        });
+                    }
+                    HudCommand::Stop => {
+                        let _ = KillSwitch::trigger_stop_sentinel(None);
+                        if let Some(tx) = cmd_state.pending_confirm.lock().await.take() {
+                            let _ = tx.send((false, true));
+                        }
+                    }
+                    HudCommand::OpenConsole => {
+                        launch_app_window(&cmd_console_url, 1360, 880, false).await;
+                    }
+                    HudCommand::Confirm {
+                        approved,
+                        abort_run,
+                    } => {
+                        if let Some(tx) = cmd_state.pending_confirm.lock().await.take() {
+                            let _ = tx.send((approved, abort_run));
+                        }
+                    }
+                }
+            }
+        });
+
+        // Monitor native HUD thread: if it exits cleanly (user clicked ×), exit server too;
+        // if Wayland layer-shell failed to connect, fall back to browser HUD window.
+        let fallback_url = url.clone();
+        if has_wayland {
+            if let Some(handle) = hud_handle {
+                tokio::task::spawn_blocking(move || match handle.join() {
+                    Ok(Ok(())) => {
+                        std::process::exit(0);
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[sky-crash] native Wayland layer-shell unavailable ({e}); falling back to browser HUD"
+                        );
+                        let rt = tokio::runtime::Handle::current();
+                        rt.spawn(async move {
+                            configure_hud_overlay(false, false).await;
+                            launch_app_window(&fallback_url, HUD_WIDTH, HUD_HEIGHT_COMPACT, true).await;
+                            configure_hud_overlay(false, true).await;
+                        });
+                    }
+                    Err(_) => {}
+                });
+            }
+        } else {
+            let u = url.clone();
+            tokio::spawn(async move {
                 configure_hud_overlay(false, false).await;
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                 launch_app_window(&u, HUD_WIDTH, HUD_HEIGHT_COMPACT, true).await;
-                // Poll Hyprland/KWin until the new window maps, then lock float+pin+top-center
                 configure_hud_overlay(false, true).await;
-            } else {
-                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
-                launch_app_window(&u, 1360, 880, false).await;
-            }
+            });
+        }
+    } else if open_window {
+        let u = url.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            launch_app_window(&u, 1360, 880, false).await;
         });
     }
 
@@ -934,6 +1090,13 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
         ("POST", "/api/stop") => {
             let _ = KillSwitch::trigger_stop_sentinel(None);
             send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
+        }
+        ("POST", "/api/shutdown") => {
+            let _ = send_json(&mut stream, "200 OK", &json!({"ok": true})).await;
+            tokio::spawn(async {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                std::process::exit(0);
+            });
         }
         ("POST", "/api/confirm") => {
             if let Ok(req) = serde_json::from_str::<ConfirmRequest>(&body) {

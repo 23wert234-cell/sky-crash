@@ -141,48 +141,12 @@ chmod 644 "$APP_DIR/sky-crash.desktop" "$APP_DIR/sky-crash-console.desktop"
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 
-# 5. Hyprland floating top-center hover rules (auto-detects Hyprland v0.53+ vs legacy windowrulev2)
-echo "[5/5] Writing Hyprland overlay rules -> $HYPR_CONF_DIR/sky-crash.conf..."
-HYPR_NEW_SYNTAX=1
-if command -v hyprctl >/dev/null 2>&1; then
-  HVER="$(hyprctl version 2>/dev/null | grep -oE 'v0\.[0-9]+' | head -n1 || true)"
-  HMINOR="${HVER#v0.}"
-  if [ -n "$HMINOR" ] && [ "$HMINOR" -lt 53 ] 2>/dev/null; then
-    HYPR_NEW_SYNTAX=0
-  fi
-fi
-
-if [ "$HYPR_NEW_SYNTAX" -eq 1 ]; then
-  cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
-# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland v0.53+ / HyDE)
-
-windowrule {
-    name = sky-crash-hud-class
-    match:class = ^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-    float = true
-    pin = true
-    border_size = 0
-    no_shadow = true
-    no_blur = true
-    rounding = 14
-    no_anim = true
-    size = 580 64
-    move = (monitor_w*0.5-290) 12
-}
-
-windowrule {
-    name = sky-crash-hud-title
-    match:title = ^(.*Sky Crash HUD.*)$
-    float = true
-    pin = true
-    border_size = 0
-    no_shadow = true
-    no_blur = true
-    rounding = 14
-    no_anim = true
-    size = 580 64
-    move = (monitor_w*0.5-290) 12
-}
+# 5. Hyprland / HyDE config (HUD now uses native Wayland zwlr_layer_shell_v1 OVERLAY — zero window rules needed!)
+echo "[5/5] Writing clean Hyprland input config -> $HYPR_CONF_DIR/sky-crash.conf..."
+cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
+# Sky Crash Hyprland / HyDE Configuration
+# Note: The Sky Crash Floating HUD now uses native Wayland zwlr_layer_shell_v1 (LAYER_OVERLAY),
+# so it hovers borderless & transparent above all workspaces with ZERO window rules needed!
 
 device {
     name = ydotoold-virtual-device
@@ -194,51 +158,27 @@ device {
 # bind = SUPER, SPACE, exec, ~/.local/bin/sky-crash hud
 # bind = SUPER, ESCAPE, exec, ~/.local/bin/sky-crash stop
 EOF
-else
-  cat > "$HYPR_CONF_DIR/sky-crash.conf" <<'EOF'
-# Sky Crash Floating Top-Center HUD Overlay Rules (Hyprland <0.53)
-
-windowrulev2 = float, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = pin, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = noborder, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = noshadow, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = rounding 14, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = size 580 64, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-windowrulev2 = move 50%-290 12, class:^(sky-crash-hud|.*127\.0\.0\.1__hud.*)$
-
-windowrulev2 = float, title:^(.*Sky Crash HUD.*)$
-windowrulev2 = pin, title:^(.*Sky Crash HUD.*)$
-windowrulev2 = noborder, title:^(.*Sky Crash HUD.*)$
-windowrulev2 = noshadow, title:^(.*Sky Crash HUD.*)$
-
-device {
-    name = ydotoold-virtual-device
-    accel_profile = flat
-    sensitivity = 0.0
-}
-EOF
-fi
 
 # Auto-wire into HyDE (~/.config/hypr/userprefs.conf) or standard ~/.config/hypr/hyprland.conf
 SOURCE_LINE="source = ~/.config/hypr/sky-crash.conf"
 if [ -f "$HYPR_CONF_DIR/userprefs.conf" ]; then
   if ! grep -Fq "sky-crash.conf" "$HYPR_CONF_DIR/userprefs.conf"; then
-    printf "\n# Sky Crash floating HUD overlay\n%s\n" "$SOURCE_LINE" >> "$HYPR_CONF_DIR/userprefs.conf"
+    printf "\n# Sky Crash input config\n%s\n" "$SOURCE_LINE" >> "$HYPR_CONF_DIR/userprefs.conf"
     echo "      Added '$SOURCE_LINE' -> $HYPR_CONF_DIR/userprefs.conf (HyDE)"
   fi
 elif [ -f "$HYPR_CONF_DIR/hyprland.conf" ]; then
   if ! grep -Fq "sky-crash.conf" "$HYPR_CONF_DIR/hyprland.conf"; then
-    printf "\n# Sky Crash floating HUD overlay\n%s\n" "$SOURCE_LINE" >> "$HYPR_CONF_DIR/hyprland.conf"
+    printf "\n# Sky Crash input config\n%s\n" "$SOURCE_LINE" >> "$HYPR_CONF_DIR/hyprland.conf"
     echo "      Added '$SOURCE_LINE' -> $HYPR_CONF_DIR/hyprland.conf"
   fi
 fi
 
-# Reload Hyprland rules immediately and stop any stale old sky-crash background server
+# Reload Hyprland config cleanly (removes any old windowrule warnings) and stop stale server
 command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
 pkill -x sky-crash >/dev/null 2>&1 || true
 
 echo ""
 echo "=== Install Complete ==="
-echo "HyDE / Hyprland overlay rules loaded and active."
+echo "Native Wayland Layer-Shell Floating HUD ready (no browser window, no Hyprland window rules needed!)."
 echo "Open your app launcher and search 'Sky Crash' (no terminal needed!)."
-echo "Future updates: click 'Update App' inside Sky Crash — downloads the prebuilt release in seconds!"
+echo "Future updates: click 'Update App' inside Sky Crash Console!"
