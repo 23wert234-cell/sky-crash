@@ -1,0 +1,1173 @@
+//! Deterministic 3-tier FSM orchestrator (`d1-omni-600M` -> `Qwen4 fast` -> `Qwen4 smart/xhigh`).
+
+use crate::actuation::settle::wait_for_ui_settle;
+use crate::actuation::ydotool::{ActuationError, YdotoolDriver};
+use crate::compositor::CompositorAdapter;
+use crate::config::SkyCrashConfig;
+use crate::models::d1_client::D1OmniClient;
+use crate::models::prompts::{QWEN4_FAST_SYSTEM_PROMPT, QWEN4_SMART_SYSTEM_PROMPT};
+use crate::models::qwen4_client::Qwen4Client;
+use crate::orchestrator::history::PromptHistoryBuilder;
+use crate::orchestrator::router::{
+    detect_action_loop, interpret_d1_decision, select_top_candidates, should_plan_upfront,
+    D1RouteDecision,
+};
+use crate::perception::atspi::AtsPiExtractor;
+use crate::perception::vision::{backproject_normalized_xy, capture_window_vision};
+use crate::safety::confirm::ConfirmationGate;
+use crate::safety::killswitch::KillSwitch;
+use crate::safety::policy::{classify_risk, redact_action_for_log};
+use crate::telemetry::{TraceLogger, TraceRecord};
+use crate::types::{
+    ActionLogEntry, D1Response, LLMUsage, MouseButton, RecoveryPlan, RecoveryStrategy, RiskLevel,
+    ScrollDirection, Subgoal, SubgoalStatus, TierName, ToolCall, UIDiff, UISnapshot, VisionFrame,
+};
+use anyhow::Result;
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[async_trait]
+pub trait DesktopBackend: Send + Sync {
+    async fn perceive(&self, snapshot_id: &str) -> Result<UISnapshot>;
+    async fn capture_vision(&self, snap: &UISnapshot) -> Result<VisionFrame>;
+    async fn execute_tool(
+        &self,
+        action: &ToolCall,
+        snap: &UISnapshot,
+        vision: Option<&VisionFrame>,
+    ) -> Result<String, ActuationError>;
+    async fn settle(&self, before: &UISnapshot, next_snap_id: &str) -> Result<(UISnapshot, UIDiff, u64), ActuationError>;
+}
+
+#[async_trait]
+pub trait D1Backend: Send + Sync {
+    #[allow(clippy::too_many_arguments)]
+    async fn evaluate_ui_step(
+        &self,
+        goal: &str,
+        subgoal: Option<&Subgoal>,
+        hints: &str,
+        recent_actions: &[String],
+        ui_dsl: &str,
+        candidate_map: &BTreeMap<String, String>,
+        screenshot_uri: Option<&str>,
+    ) -> Result<D1Response>;
+}
+
+#[async_trait]
+pub trait Qwen4Backend: Send + Sync {
+    async fn fast_tool_call(&self, messages: &[Value]) -> Result<(ToolCall, LLMUsage)>;
+    async fn smart_plan_or_recover(
+        &self,
+        messages: &[Value],
+        hard_recovery: bool,
+    ) -> Result<(RecoveryPlan, LLMUsage)>;
+}
+
+#[async_trait]
+impl D1Backend for D1OmniClient {
+    async fn evaluate_ui_step(
+        &self,
+        goal: &str,
+        subgoal: Option<&Subgoal>,
+        hints: &str,
+        recent_actions: &[String],
+        ui_dsl: &str,
+        candidate_map: &BTreeMap<String, String>,
+        screenshot_uri: Option<&str>,
+    ) -> Result<D1Response> {
+        D1OmniClient::evaluate_ui_step(
+            self,
+            goal,
+            subgoal,
+            hints,
+            recent_actions,
+            ui_dsl,
+            candidate_map,
+            screenshot_uri,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl Qwen4Backend for Qwen4Client {
+    async fn fast_tool_call(&self, messages: &[Value]) -> Result<(ToolCall, LLMUsage)> {
+        Qwen4Client::fast_tool_call(self, messages).await
+    }
+
+    async fn smart_plan_or_recover(
+        &self,
+        messages: &[Value],
+        hard_recovery: bool,
+    ) -> Result<(RecoveryPlan, LLMUsage)> {
+        Qwen4Client::smart_plan_or_recover(self, messages, hard_recovery).await
+    }
+}
+
+/// Real Wayland desktop backend combining CompositorAdapter + AtsPiExtractor + YdotoolDriver + Vision.
+pub struct LiveDesktopBackend {
+    compositor: Box<dyn CompositorAdapter>,
+    extractor: AtsPiExtractor,
+    driver: YdotoolDriver,
+    killswitch: Arc<KillSwitch>,
+    cfg: SkyCrashConfig,
+}
+
+impl LiveDesktopBackend {
+    pub fn new(
+        compositor: Box<dyn CompositorAdapter>,
+        extractor: AtsPiExtractor,
+        driver: YdotoolDriver,
+        killswitch: Arc<KillSwitch>,
+        cfg: SkyCrashConfig,
+    ) -> Self {
+        Self {
+            compositor,
+            extractor,
+            driver,
+            killswitch,
+            cfg,
+        }
+    }
+}
+
+#[async_trait]
+impl DesktopBackend for LiveDesktopBackend {
+    async fn perceive(&self, snapshot_id: &str) -> Result<UISnapshot> {
+        let win = self.compositor.get_active_window().await?;
+        Ok(self.extractor.capture_snapshot(&win, snapshot_id).await)
+    }
+
+    async fn capture_vision(&self, snap: &UISnapshot) -> Result<VisionFrame> {
+        capture_window_vision(&snap.window, &snap.elements, &self.cfg.vision).await
+    }
+
+    async fn execute_tool(
+        &self,
+        action: &ToolCall,
+        snap: &UISnapshot,
+        vision: Option<&VisionFrame>,
+    ) -> Result<String, ActuationError> {
+        match action.tool.as_str() {
+            "click" => {
+                let btn = match action.args.get("button").and_then(|v| v.as_str()) {
+                    Some("right") => MouseButton::Right,
+                    Some("middle") => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+                let clicks = if action
+                    .args
+                    .get("double_click")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    2
+                } else {
+                    1
+                };
+                if let Some(eid) = action.args.get("element_id").and_then(|v| v.as_u64()) {
+                    self.driver.click_element(snap, eid as u32, btn, clicks).await?;
+                    Ok("OK".to_string())
+                } else if let (Some(nx), Some(ny)) = (
+                    action.args.get("x").and_then(|v| v.as_i64()),
+                    action.args.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    let (sx, sy) = if let Some(frame) = vision {
+                        backproject_normalized_xy(nx as i32, ny as i32, frame)
+                    } else {
+                        (
+                            snap.window.x + ((nx as f64 / 1000.0) * snap.window.width as f64).round() as i32,
+                            snap.window.y + ((ny as f64 / 1000.0) * snap.window.height as f64).round() as i32,
+                        )
+                    };
+                    self.driver.click_xy(sx, sy, btn, clicks, None).await?;
+                    Ok("OK".to_string())
+                } else {
+                    Err(ActuationError::InvalidArgs("click requires element_id or (x,y)".to_string()))
+                }
+            }
+            "type_text" => {
+                let text = action
+                    .args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| ActuationError::InvalidArgs("type_text missing text".to_string()))?;
+                let eid = action.args.get("element_id").and_then(|v| v.as_u64()).map(|n| n as u32);
+                let clear_first = action.args.get("clear_first").and_then(|v| v.as_bool()).unwrap_or(false);
+                let submit = action
+                    .args
+                    .get("press_enter")
+                    .or_else(|| action.args.get("submit"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.driver
+                    .type_text(text, &snap.window.app_class, Some(snap), eid, clear_first, submit)
+                    .await?;
+                Ok("OK".to_string())
+            }
+            "hotkey" => {
+                let keys: Vec<String> = action
+                    .args
+                    .get("keys")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.driver.hotkey(&keys).await?;
+                Ok("OK".to_string())
+            }
+            "scroll" => {
+                let dir = match action.args.get("direction").and_then(|v| v.as_str()) {
+                    Some("up") => ScrollDirection::Up,
+                    Some("left") => ScrollDirection::Left,
+                    Some("right") => ScrollDirection::Right,
+                    _ => ScrollDirection::Down,
+                };
+                let amount = action.args.get("amount").and_then(|v| v.as_i64()).unwrap_or(3) as i32;
+                let (cx, cy) = action
+                    .args
+                    .get("element_id")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|eid| snap.get_element(eid as u32))
+                    .map(|el| (el.cx, el.cy))
+                    .unwrap_or((
+                        snap.window.x + snap.window.width / 2,
+                        snap.window.y + snap.window.height / 2,
+                    ));
+                self.driver.scroll(cx, cy, dir, amount).await?;
+                Ok("OK".to_string())
+            }
+            "focus_window" => {
+                let q = action
+                    .args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let ok = self
+                    .compositor
+                    .focus_window(q)
+                    .await
+                    .map_err(|e| ActuationError::CommandFailed(e.to_string()))?;
+                Ok(if ok { "OK".to_string() } else { "NOT_FOUND".to_string() })
+            }
+            "launch_app" => {
+                let cmd = action
+                    .args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                self.driver.launch_app(cmd).await?;
+                Ok("OK".to_string())
+            }
+            "wait" => {
+                let ms = action
+                    .args
+                    .get("ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(500)
+                    .clamp(50, 5000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok("OK".to_string())
+            }
+            other => Err(ActuationError::InvalidArgs(format!("Unsupported tool {other:?}"))),
+        }
+    }
+
+    async fn settle(
+        &self,
+        before: &UISnapshot,
+        next_snap_id: &str,
+    ) -> Result<(UISnapshot, UIDiff, u64), ActuationError> {
+        let sid = next_snap_id.to_string();
+        let before_clone = before.clone();
+        wait_for_ui_settle(
+            before,
+            || {
+                let sid_c = sid.clone();
+                let fallback_snap = before_clone.clone();
+                async move {
+                    self.perceive(&sid_c)
+                        .await
+                        .unwrap_or(fallback_snap)
+                }
+            },
+            &self.cfg.perception,
+            &self.killswitch,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunStatus {
+    Done,
+    Failed,
+    Aborted,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunResult {
+    pub status: RunStatus,
+    pub summary: String,
+    pub steps: usize,
+    pub d1_steps: usize,
+    pub qwen4_fast_steps: usize,
+    pub qwen4_smart_steps: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    pub plan_first: bool,
+    pub force_vision: bool,
+    pub allow_destructive: bool,
+}
+
+pub struct Orchestrator {
+    cfg: SkyCrashConfig,
+    desktop: Arc<dyn DesktopBackend>,
+    d1: Arc<dyn D1Backend>,
+    qwen4: Arc<dyn Qwen4Backend>,
+    confirm_gate: ConfirmationGate,
+    killswitch: Arc<KillSwitch>,
+    logger: Option<TraceLogger>,
+}
+
+impl Orchestrator {
+    pub fn new(
+        cfg: SkyCrashConfig,
+        desktop: Arc<dyn DesktopBackend>,
+        d1: Arc<dyn D1Backend>,
+        qwen4: Arc<dyn Qwen4Backend>,
+        confirm_gate: ConfirmationGate,
+        killswitch: Arc<KillSwitch>,
+        logger: Option<TraceLogger>,
+    ) -> Self {
+        Self {
+            cfg,
+            desktop,
+            d1,
+            qwen4,
+            confirm_gate,
+            killswitch,
+            logger,
+        }
+    }
+
+    pub async fn run(&mut self, goal: &str, opts: RunOptions) -> Result<RunResult> {
+        let history = PromptHistoryBuilder::new(self.cfg.orchestrator.action_log_limit);
+        let mut subgoals: Vec<Subgoal> = Vec::new();
+        let mut hints = String::new();
+        let mut action_log: Vec<ActionLogEntry> = Vec::new();
+        let mut recent_keys: Vec<(String, String)> = Vec::new();
+
+        let mut step = 0usize;
+        let mut d1_steps = 0usize;
+        let mut qwen4_fast_steps = 0usize;
+        let mut qwen4_smart_steps = 0usize;
+        let mut unchanged_streak = 0usize;
+        let mut consecutive_s2 = 0usize;
+        let mut subgoal_steps = 0usize;
+
+        let mut snap = self.desktop.perceive("s0000").await?;
+        let mut pending_vision: Option<VisionFrame> = None;
+
+        // Initial Step-0 routing: upfront S2 planning when complex or empty a11y
+        if should_plan_upfront(goal, &snap, opts.plan_first) {
+            if !snap.a11y_available || snap.elements.len() < self.cfg.perception.min_elements_before_vision || opts.force_vision {
+                pending_vision = self.desktop.capture_vision(&snap).await.ok();
+            }
+            let msgs = history.build_messages(
+                QWEN4_SMART_SYSTEM_PROMPT,
+                goal,
+                &subgoals,
+                &hints,
+                &action_log,
+                &snap.ui_dsl,
+                pending_vision.as_ref(),
+            );
+            let (plan, _usage) = self.qwen4.smart_plan_or_recover(&msgs, false).await?;
+            qwen4_smart_steps += 1;
+            match plan.strategy {
+                RecoveryStrategy::Complete => {
+                    return Ok(RunResult {
+                        status: RunStatus::Done,
+                        summary: plan.diagnosis,
+                        steps: 0,
+                        d1_steps,
+                        qwen4_fast_steps,
+                        qwen4_smart_steps,
+                    });
+                }
+                RecoveryStrategy::Abort => {
+                    return Ok(RunResult {
+                        status: RunStatus::Failed,
+                        summary: plan.diagnosis,
+                        steps: 0,
+                        d1_steps,
+                        qwen4_fast_steps,
+                        qwen4_smart_steps,
+                    });
+                }
+                _ => {
+                    subgoals = activate_first_subgoal(plan.subgoals);
+                    hints = plan.hints_for_s1;
+                }
+            }
+            pending_vision = None;
+        }
+
+        while step < self.cfg.general.max_total_steps {
+            if self.killswitch.is_triggered() {
+                return Ok(RunResult {
+                    status: RunStatus::Aborted,
+                    summary: "Aborted by kill-switch".to_string(),
+                    steps: step,
+                    d1_steps,
+                    qwen4_fast_steps,
+                    qwen4_smart_steps,
+                });
+            }
+            step += 1;
+
+            let mut escalate_reason: Option<String> = None;
+            let mut attach_vision = opts.force_vision;
+
+            // Pre-step deterministic escalation checks
+            if !snap.a11y_available
+                || snap.elements.len() < self.cfg.perception.min_elements_before_vision
+            {
+                escalate_reason = Some("EMPTY_A11Y_TREE".to_string());
+                attach_vision = true;
+            } else if unchanged_streak >= self.cfg.orchestrator.stuck_hash_threshold {
+                escalate_reason = Some("STUCK_STATE_HASH".to_string());
+                attach_vision = true;
+            } else if detect_action_loop(&recent_keys, self.cfg.orchestrator.action_loop_window) {
+                escalate_reason = Some("ACTION_LOOP".to_string());
+                attach_vision = true;
+            } else if let Some(active_sg) = current_active_subgoal(&subgoals) {
+                if subgoal_steps >= active_sg.max_s1_steps {
+                    escalate_reason = Some("SUBGOAL_BUDGET_EXCEEDED".to_string());
+                    attach_vision = true;
+                }
+            }
+
+            let mut chosen_action: Option<(TierName, ToolCall, f64, LLMUsage)> = None;
+
+            // TIER 0: d1-omni-600M single-forward-pass reflex
+            if escalate_reason.is_none() {
+                let active_sg = current_active_subgoal(&subgoals);
+                let query = format!(
+                    "{} {} {}",
+                    active_sg.map(|s| s.description.as_str()).unwrap_or(""),
+                    hints,
+                    goal
+                );
+                let cands = select_top_candidates(
+                    &snap.elements,
+                    &query,
+                    self.cfg.models.d1_omni.max_candidates,
+                );
+                let recent_strs: Vec<String> = action_log
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .rev()
+                    .map(|e| format!("{}|{}|{}", e.step, e.action_summary, e.diff_summary))
+                    .collect();
+
+                if let Ok(d1_resp) = self
+                    .d1
+                    .evaluate_ui_step(
+                        goal,
+                        active_sg,
+                        &hints,
+                        &recent_strs,
+                        &snap.ui_dsl,
+                        &cands,
+                        None,
+                    )
+                    .await
+                {
+                    d1_steps += 1;
+                    let d1_usage = LLMUsage {
+                        prompt_tokens: d1_resp.input_tokens,
+                        cached_tokens: 0,
+                        completion_tokens: 0,
+                        latency_ms: d1_resp.latency_ms,
+                    };
+                    match interpret_d1_decision(&d1_resp, &self.cfg.models.d1_omni) {
+                        D1RouteDecision::SubgoalDone => {
+                            subgoal_steps = 0;
+                            consecutive_s2 = 0;
+                            if advance_subgoal(&mut subgoals) {
+                                continue;
+                            } else {
+                                return Ok(RunResult {
+                                    status: RunStatus::Done,
+                                    summary: "All subgoals completed (verified by d1-omni)".to_string(),
+                                    steps: step,
+                                    d1_steps,
+                                    qwen4_fast_steps,
+                                    qwen4_smart_steps,
+                                });
+                            }
+                        }
+                        D1RouteDecision::Done => {
+                            return Ok(RunResult {
+                                status: RunStatus::Done,
+                                summary: "Goal completed (verified by d1-omni)".to_string(),
+                                steps: step,
+                                d1_steps,
+                                qwen4_fast_steps,
+                                qwen4_smart_steps,
+                            });
+                        }
+                        D1RouteDecision::ClickCandidate {
+                            element_id,
+                            destructive_prob,
+                            ..
+                        } => {
+                            chosen_action = Some((
+                                TierName::D1Omni,
+                                ToolCall {
+                                    tool: "click".to_string(),
+                                    args: json!({"element_id": element_id, "button": "left"}),
+                                },
+                                destructive_prob,
+                                d1_usage,
+                            ));
+                        }
+                        D1RouteDecision::NeedGeneration { destructive_prob } => {
+                            // TIER 1: Qwen4 fast generative tool call
+                            let msgs = history.build_messages(
+                                QWEN4_FAST_SYSTEM_PROMPT,
+                                goal,
+                                &subgoals,
+                                &hints,
+                                &action_log,
+                                &snap.ui_dsl,
+                                None,
+                            );
+                            match self.qwen4.fast_tool_call(&msgs).await {
+                                Ok((tc, usage)) => {
+                                    qwen4_fast_steps += 1;
+                                    match tc.tool.as_str() {
+                                        "done" => {
+                                            let sum = tc
+                                                .args
+                                                .get("summary")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("Done")
+                                                .to_string();
+                                            return Ok(RunResult {
+                                                status: RunStatus::Done,
+                                                summary: sum,
+                                                steps: step,
+                                                d1_steps,
+                                                qwen4_fast_steps,
+                                                qwen4_smart_steps,
+                                            });
+                                        }
+                                        "fail" => {
+                                            let reason = tc
+                                                .args
+                                                .get("reason")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("Failed")
+                                                .to_string();
+                                            return Ok(RunResult {
+                                                status: RunStatus::Failed,
+                                                summary: reason,
+                                                steps: step,
+                                                d1_steps,
+                                                qwen4_fast_steps,
+                                                qwen4_smart_steps,
+                                            });
+                                        }
+                                        "subgoal_complete" => {
+                                            subgoal_steps = 0;
+                                            consecutive_s2 = 0;
+                                            if advance_subgoal(&mut subgoals) {
+                                                continue;
+                                            }
+                                            return Ok(RunResult {
+                                                status: RunStatus::Done,
+                                                summary: "All subgoals completed".to_string(),
+                                                steps: step,
+                                                d1_steps,
+                                                qwen4_fast_steps,
+                                                qwen4_smart_steps,
+                                            });
+                                        }
+                                        "request_vision" => {
+                                            escalate_reason = Some("REQUEST_VISION".to_string());
+                                            attach_vision = true;
+                                        }
+                                        "escalate_to_system2" => {
+                                            escalate_reason = Some("EXPLICIT_ESCALATE".to_string());
+                                            attach_vision = true;
+                                        }
+                                        _ => {
+                                            chosen_action = Some((
+                                                TierName::Qwen4Fast,
+                                                tc,
+                                                destructive_prob,
+                                                usage,
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    escalate_reason = Some(format!("TIER1_ERROR: {e}"));
+                                }
+                            }
+                        }
+                        D1RouteDecision::NeedVision => {
+                            escalate_reason = Some("D1_NEED_VISION".to_string());
+                            attach_vision = true;
+                        }
+                        D1RouteDecision::EscalateS2 { reason } => {
+                            escalate_reason = Some(reason);
+                            attach_vision = snap.truncated;
+                        }
+                    }
+                } else {
+                    escalate_reason = Some("D1_UNREACHABLE".to_string());
+                }
+            }
+
+            // TIER 2: Qwen4 smart recovery / visual grounding
+            if let Some(reason) = escalate_reason.clone() {
+                consecutive_s2 += 1;
+                if consecutive_s2 >= self.cfg.orchestrator.max_consecutive_s2_escalations {
+                    return Ok(RunResult {
+                        status: RunStatus::Failed,
+                        summary: format!(
+                            "Circuit breaker tripped after {} consecutive S2 escalations (last: {reason})",
+                            consecutive_s2
+                        ),
+                        steps: step,
+                        d1_steps,
+                        qwen4_fast_steps,
+                        qwen4_smart_steps,
+                    });
+                }
+                let hard_recovery = consecutive_s2 >= 2;
+                if attach_vision || hard_recovery {
+                    pending_vision = self.desktop.capture_vision(&snap).await.ok();
+                }
+                let msgs = history.build_messages(
+                    QWEN4_SMART_SYSTEM_PROMPT,
+                    goal,
+                    &subgoals,
+                    &hints,
+                    &action_log,
+                    &snap.ui_dsl,
+                    pending_vision.as_ref(),
+                );
+                let (plan, usage) = self.qwen4.smart_plan_or_recover(&msgs, hard_recovery).await?;
+                qwen4_smart_steps += 1;
+                let tier = if hard_recovery {
+                    TierName::Qwen4Xhigh
+                } else {
+                    TierName::Qwen4Smart
+                };
+
+                match plan.strategy {
+                    RecoveryStrategy::Complete => {
+                        return Ok(RunResult {
+                            status: RunStatus::Done,
+                            summary: plan.diagnosis,
+                            steps: step,
+                            d1_steps,
+                            qwen4_fast_steps,
+                            qwen4_smart_steps,
+                        });
+                    }
+                    RecoveryStrategy::Abort => {
+                        return Ok(RunResult {
+                            status: RunStatus::Failed,
+                            summary: plan.diagnosis,
+                            steps: step,
+                            d1_steps,
+                            qwen4_fast_steps,
+                            qwen4_smart_steps,
+                        });
+                    }
+                    RecoveryStrategy::DelegateS1 => {
+                        if !plan.subgoals.is_empty() {
+                            subgoals = activate_first_subgoal(plan.subgoals);
+                        }
+                        hints = plan.hints_for_s1;
+                        unchanged_streak = 0;
+                        recent_keys.clear();
+                        pending_vision = None;
+                        continue;
+                    }
+                    RecoveryStrategy::ExecuteOneThenS1 => {
+                        if !plan.subgoals.is_empty() {
+                            subgoals = activate_first_subgoal(plan.subgoals);
+                        }
+                        hints = plan.hints_for_s1;
+                        if let Some(override_act) = plan.override_action {
+                            chosen_action = Some((tier, override_act, 0.0, usage));
+                        } else {
+                            pending_vision = None;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            let Some((tier, action, d1_destr_prob, usage)) = chosen_action else {
+                continue;
+            };
+
+            // Safety gate & confirmation
+            let (risk, risk_reason) = classify_risk(
+                &action,
+                &snap,
+                &self.cfg.security,
+                d1_destr_prob,
+                self.cfg.models.d1_omni.destructive_threshold,
+                opts.allow_destructive,
+            );
+            let act_summary = format!("{}({})", action.tool, action.args);
+            if risk == RiskLevel::Blocked {
+                action_log.push(ActionLogEntry {
+                    step,
+                    tier,
+                    action_summary: act_summary,
+                    result: format!("POLICY_BLOCKED: {risk_reason}"),
+                    diff_summary: "ui=UNCHANGED".to_string(),
+                });
+                unchanged_streak += 1;
+                pending_vision = None;
+                continue;
+            }
+            let (approved, abort_run) = self
+                .confirm_gate
+                .confirm(risk, &act_summary, &risk_reason)
+                .await?;
+            if abort_run {
+                return Ok(RunResult {
+                    status: RunStatus::Aborted,
+                    summary: "Aborted during confirmation prompt".to_string(),
+                    steps: step,
+                    d1_steps,
+                    qwen4_fast_steps,
+                    qwen4_smart_steps,
+                });
+            }
+            if !approved {
+                action_log.push(ActionLogEntry {
+                    step,
+                    tier,
+                    action_summary: act_summary,
+                    result: "DENIED_BY_USER".to_string(),
+                    diff_summary: "ui=UNCHANGED".to_string(),
+                });
+                unchanged_streak += 1;
+                pending_vision = None;
+                continue;
+            }
+
+            // Actuate + Settle
+            let act_started = Instant::now();
+            let exec_res = self
+                .desktop
+                .execute_tool(&action, &snap, pending_vision.as_ref())
+                .await;
+            let act_ms = act_started.elapsed().as_millis() as u64;
+            let vision_used = pending_vision.is_some();
+            pending_vision = None;
+
+            let (result_str, next_snap, diff, settle_ms) = match exec_res {
+                Ok(ok_str) => {
+                    let next_id = format!("s{step:04}");
+                    match self.desktop.settle(&snap, &next_id).await {
+                        Ok((ns, d, sms)) => (ok_str, ns, d, sms),
+                        Err(ActuationError::AbortedByUser) => {
+                            return Ok(RunResult {
+                                status: RunStatus::Aborted,
+                                summary: "Aborted by kill-switch during settle".to_string(),
+                                steps: step,
+                                d1_steps,
+                                qwen4_fast_steps,
+                                qwen4_smart_steps,
+                            });
+                        }
+                        Err(e) => (
+                            format!("SETTLE_ERR: {e}"),
+                            snap.clone(),
+                            UIDiff {
+                                changed: false,
+                                window_changed: false,
+                                added_count: 0,
+                                removed_count: 0,
+                                value_changed_count: 0,
+                            },
+                            0,
+                        ),
+                    }
+                }
+                Err(ActuationError::AbortedByUser) => {
+                    return Ok(RunResult {
+                        status: RunStatus::Aborted,
+                        summary: "Aborted by kill-switch".to_string(),
+                        steps: step,
+                        d1_steps,
+                        qwen4_fast_steps,
+                        qwen4_smart_steps,
+                    });
+                }
+                Err(e) => (
+                    format!("ERR: {e}"),
+                    snap.clone(),
+                    UIDiff {
+                        changed: false,
+                        window_changed: false,
+                        added_count: 0,
+                        removed_count: 0,
+                        value_changed_count: 0,
+                    },
+                    0,
+                ),
+            };
+
+            if diff.changed {
+                unchanged_streak = 0;
+                consecutive_s2 = 0;
+            } else {
+                unchanged_streak += 1;
+            }
+            subgoal_steps += 1;
+
+            recent_keys.push((action.tool.clone(), action.args.to_string()));
+            action_log.push(ActionLogEntry {
+                step,
+                tier,
+                action_summary: act_summary,
+                result: result_str.clone(),
+                diff_summary: diff.to_compact_string(),
+            });
+
+            if let Some(ref mut logger) = self.logger {
+                let ts_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let _ = logger.log_step(&TraceRecord {
+                    run_id: logger.run_id().to_string(),
+                    step,
+                    ts_ms,
+                    tier,
+                    prompt_tokens: usage.prompt_tokens,
+                    cached_tokens: usage.cached_tokens,
+                    completion_tokens: usage.completion_tokens,
+                    perceive_ms: snap.extract_ms,
+                    infer_ms: usage.latency_ms,
+                    act_ms,
+                    settle_ms,
+                    ui_hash_before: snap.ui_hash.clone(),
+                    ui_hash_after: next_snap.ui_hash.clone(),
+                    ui_changed: diff.changed,
+                    vision_used,
+                    action: redact_action_for_log(&action, &snap),
+                    risk,
+                    result: result_str,
+                    escalation_reason: escalate_reason,
+                });
+            }
+
+            snap = next_snap;
+        }
+
+        Ok(RunResult {
+            status: RunStatus::Failed,
+            summary: format!("Reached max_total_steps ({})", self.cfg.general.max_total_steps),
+            steps: step,
+            d1_steps,
+            qwen4_fast_steps,
+            qwen4_smart_steps,
+        })
+    }
+}
+
+fn current_active_subgoal(subgoals: &[Subgoal]) -> Option<&Subgoal> {
+    subgoals
+        .iter()
+        .find(|s| s.status == SubgoalStatus::Active)
+        .or_else(|| subgoals.iter().find(|s| s.status == SubgoalStatus::Pending))
+}
+
+fn activate_first_subgoal(mut subgoals: Vec<Subgoal>) -> Vec<Subgoal> {
+    if let Some(first) = subgoals.iter_mut().find(|s| s.status != SubgoalStatus::Done) {
+        first.status = SubgoalStatus::Active;
+    }
+    subgoals
+}
+
+fn advance_subgoal(subgoals: &mut [Subgoal]) -> bool {
+    if let Some(active) = subgoals.iter_mut().find(|s| s.status == SubgoalStatus::Active) {
+        active.status = SubgoalStatus::Done;
+    }
+    if let Some(next) = subgoals.iter_mut().find(|s| s.status == SubgoalStatus::Pending) {
+        next.status = SubgoalStatus::Active;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{CompositorType, D1Answer, UIElement, WindowInfo};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fake_snap(hash: &str) -> UISnapshot {
+        UISnapshot {
+            snapshot_id: "s0".to_string(),
+            window: WindowInfo {
+                compositor: CompositorType::Hyprland,
+                window_id: "0x1".to_string(),
+                pid: 1,
+                app_class: "firefox".to_string(),
+                title: "Browser".to_string(),
+                x: 0,
+                y: 0,
+                width: 1200,
+                height: 800,
+                scale: 1.0,
+                monitor_name: "DP-1".to_string(),
+                monitor_x: 0,
+                monitor_y: 0,
+                monitor_width: 1920,
+                monitor_height: 1080,
+                is_fullscreen: false,
+            },
+            elements: vec![
+                UIElement {
+                    id: 1,
+                    role: "btn".to_string(),
+                    label: "Settings".to_string(),
+                    value: None,
+                    x: 10,
+                    y: 10,
+                    width: 80,
+                    height: 30,
+                    cx: 50,
+                    cy: 25,
+                    flags: vec![],
+                },
+                UIElement {
+                    id: 2,
+                    role: "btn".to_string(),
+                    label: "Help".to_string(),
+                    value: None,
+                    x: 100,
+                    y: 10,
+                    width: 80,
+                    height: 30,
+                    cx: 140,
+                    cy: 25,
+                    flags: vec![],
+                },
+                UIElement {
+                    id: 3,
+                    role: "btn".to_string(),
+                    label: "Close".to_string(),
+                    value: None,
+                    x: 200,
+                    y: 10,
+                    width: 80,
+                    height: 30,
+                    cx: 240,
+                    cy: 25,
+                    flags: vec![],
+                },
+            ],
+            context: vec![],
+            ui_dsl: "1|btn|\"Settings\"|@50,25\n".to_string(),
+            ui_hash: hash.to_string(),
+            truncated: false,
+            a11y_available: true,
+            coord_space: "desktop_global".to_string(),
+            extract_ms: 5,
+        }
+    }
+
+    struct FakeDesktop {
+        changes_ui: bool,
+    }
+
+    #[async_trait]
+    impl DesktopBackend for FakeDesktop {
+        async fn perceive(&self, _sid: &str) -> Result<UISnapshot> {
+            Ok(fake_snap("hash_0001"))
+        }
+        async fn capture_vision(&self, _snap: &UISnapshot) -> Result<VisionFrame> {
+            Ok(VisionFrame {
+                jpeg_b64: "AA==".to_string(),
+                data_uri: "data:image/jpeg;base64,AA==".to_string(),
+                orig_width: 800,
+                orig_height: 600,
+                scaled_width: 800,
+                scaled_height: 600,
+                origin_x: 0,
+                origin_y: 0,
+                logical_width: 800,
+                logical_height: 600,
+                capture_ms: 10,
+            })
+        }
+        async fn execute_tool(
+            &self,
+            _action: &ToolCall,
+            _snap: &UISnapshot,
+            _vision: Option<&VisionFrame>,
+        ) -> Result<String, ActuationError> {
+            Ok("OK".to_string())
+        }
+        async fn settle(
+            &self,
+            before: &UISnapshot,
+            _next_snap_id: &str,
+        ) -> Result<(UISnapshot, UIDiff, u64), ActuationError> {
+            if self.changes_ui {
+                let next = fake_snap("hash_0002");
+                Ok((
+                    next,
+                    UIDiff {
+                        changed: true,
+                        window_changed: false,
+                        added_count: 1,
+                        removed_count: 0,
+                        value_changed_count: 0,
+                    },
+                    20,
+                ))
+            } else {
+                Ok((
+                    before.clone(),
+                    UIDiff {
+                        changed: false,
+                        window_changed: false,
+                        added_count: 0,
+                        removed_count: 0,
+                        value_changed_count: 0,
+                    },
+                    20,
+                ))
+            }
+        }
+    }
+
+    struct FastD1Fake {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl D1Backend for FastD1Fake {
+        async fn evaluate_ui_step(
+            &self,
+            _goal: &str,
+            _subgoal: Option<&Subgoal>,
+            _hints: &str,
+            _recent: &[String],
+            _ui_dsl: &str,
+            _cands: &BTreeMap<String, String>,
+            _uri: Option<&str>,
+        ) -> Result<D1Response> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut answers = HashMap::new();
+            if n == 0 {
+                answers.insert(
+                    "subgoal_done".to_string(),
+                    D1Answer { kind: "noul".to_string(), noul: Some(0.05), choice: None, probabilities: HashMap::new(), score: None },
+                );
+                answers.insert(
+                    "next_mode".to_string(),
+                    D1Answer { kind: "choice".to_string(), noul: None, choice: Some("click_candidate".to_string()), probabilities: HashMap::from([("click_candidate".to_string(), 0.95)]), score: None },
+                );
+                answers.insert(
+                    "target_element".to_string(),
+                    D1Answer { kind: "choice".to_string(), noul: None, choice: Some("id_1".to_string()), probabilities: HashMap::from([("id_1".to_string(), 0.92)]), score: None },
+                );
+                answers.insert(
+                    "is_destructive".to_string(),
+                    D1Answer { kind: "noul".to_string(), noul: Some(0.01), choice: None, probabilities: HashMap::new(), score: None },
+                );
+            } else {
+                answers.insert(
+                    "subgoal_done".to_string(),
+                    D1Answer { kind: "noul".to_string(), noul: Some(0.96), choice: None, probabilities: HashMap::new(), score: None },
+                );
+            }
+            Ok(D1Response {
+                model: "d1-omni-600m".to_string(),
+                answers,
+                input_tokens: 80,
+                output_tokens: 0,
+                latency_ms: 35,
+            })
+        }
+    }
+
+    struct UnusedQwen4;
+
+    #[async_trait]
+    impl Qwen4Backend for UnusedQwen4 {
+        async fn fast_tool_call(&self, _messages: &[Value]) -> Result<(ToolCall, LLMUsage)> {
+            unreachable!("Qwen4 fast should not be called on pure d1-omni click path")
+        }
+        async fn smart_plan_or_recover(
+            &self,
+            _messages: &[Value],
+            _hard: bool,
+        ) -> Result<(RecoveryPlan, LLMUsage)> {
+            Ok((
+                RecoveryPlan {
+                    diagnosis: "Retry".to_string(),
+                    strategy: RecoveryStrategy::DelegateS1,
+                    override_action: None,
+                    subgoals: vec![],
+                    hints_for_s1: String::new(),
+                },
+                LLMUsage::default(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn fast_d1_path_completes_with_zero_qwen4_calls() {
+        let mut cfg = SkyCrashConfig::default();
+        cfg.security.policy = "auto".to_string();
+        let ks = Arc::new(KillSwitch::with_sentinel_path(std::path::PathBuf::from(
+            "/tmp/nonexistent_sky_fsm_test",
+        )));
+        let mut orch = Orchestrator::new(
+            cfg.clone(),
+            Arc::new(FakeDesktop { changes_ui: true }),
+            Arc::new(FastD1Fake { calls: AtomicUsize::new(0) }),
+            Arc::new(UnusedQwen4),
+            ConfirmationGate::new(cfg.security, None),
+            ks,
+            None,
+        );
+        let res = orch.run("Click Settings", RunOptions::default()).await.unwrap();
+        assert_eq!(res.status, RunStatus::Done);
+        assert_eq!(res.d1_steps, 2);
+        assert_eq!(res.qwen4_fast_steps, 0);
+        assert_eq!(res.qwen4_smart_steps, 0);
+    }
+}

@@ -1,0 +1,39 @@
+[package]
+name = "sky-crash"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-fast local Linux Wayland desktop automation in Rust with Liquid AI d1-omni-600M System 1, Qwen4-35B-A3B System 2, Cohere ASR, and Pokka TTS"
+
+[lib]
+name = "sky_crash"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sky-crash"
+path = "src/main.rs"
+
+[features]
+default = []
+tls = ["reqwest/rustls-tls"]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }

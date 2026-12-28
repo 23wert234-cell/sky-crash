@@ -1,0 +1,321 @@
+//! OpenAI-compatible client for local `Qwen4-35B-A3B` (Tier 1 fast + Tier 2 smart/recovery).
+
+use crate::config::Qwen4Config;
+use crate::models::prompts::qwen4_tools_schema;
+use crate::types::{LLMUsage, RecoveryPlan, ToolCall};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct Qwen4Client {
+    http: reqwest::Client,
+    cfg: Qwen4Config,
+}
+
+impl Qwen4Client {
+    pub fn new(cfg: Qwen4Config) -> Result<Self> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(2.0)))
+            .build()
+            .context("Failed to build reqwest client for Qwen4")?;
+        Ok(Self { http, cfg })
+    }
+
+    pub fn config(&self) -> &Qwen4Config {
+        &self.cfg
+    }
+
+    fn base(&self) -> &str {
+        self.cfg.base_url.trim_end_matches('/')
+    }
+
+    pub async fn health(&self) -> bool {
+        let url = format!("{}/models", self.base());
+        match self
+            .http
+            .get(&url)
+            .bearer_auth(&self.cfg.api_key)
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    /// Tier 1: Fast generative single tool call (`reasoning_effort = low/none`, `preserve_thinking = false`).
+    pub async fn fast_tool_call(&self, messages: &[Value]) -> Result<(ToolCall, LLMUsage)> {
+        let url = format!("{}/chat/completions", self.base());
+        let body = json!({
+            "model": self.cfg.model,
+            "messages": messages,
+            "tools": qwen4_tools_schema(),
+            "tool_choice": "required",
+            "parallel_tool_calls": false,
+            "temperature": self.cfg.fast_temperature,
+            "top_p": 1.0,
+            "max_tokens": self.cfg.fast_max_tokens,
+            "reasoning_effort": self.cfg.fast_reasoning_effort,
+            "chat_template_kwargs": {
+                "preserve_thinking": self.cfg.preserve_thinking
+            }
+        });
+
+        let started = Instant::now();
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.cfg.api_key)
+            .json(&body)
+            .send()
+            .await
+            .context("Qwen4 fast_tool_call HTTP request failed")?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("Qwen4 fast_tool_call failed ({code}): {text}");
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .context("Qwen4 fast_tool_call invalid JSON")?;
+        let usage = extract_usage(&v, started.elapsed().as_millis() as u64);
+
+        let msg = v
+            .pointer("/choices/0/message")
+            .context("Qwen4 response missing choices[0].message")?;
+        if let Some(tc) = msg.pointer("/tool_calls/0/function") {
+            let name = tc
+                .get("name")
+                .and_then(|s| s.as_str())
+                .context("tool_call missing function.name")?
+                .to_string();
+            let args_val = match tc.get("arguments") {
+                Some(Value::String(s)) => {
+                    serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                }
+                Some(other) => other.clone(),
+                None => json!({}),
+            };
+            return Ok((
+                ToolCall {
+                    tool: name,
+                    args: args_val,
+                },
+                usage,
+            ));
+        }
+
+        // Fallback: parse JSON tool call from message content if parser emitted inline JSON
+        if let Some(content) = msg.get("content").and_then(|s| s.as_str()) {
+            let cleaned = strip_json_fences(content);
+            if let Ok(tc) = serde_json::from_str::<ToolCall>(&cleaned) {
+                return Ok((tc, usage));
+            }
+        }
+
+        bail!("Qwen4 fast_tool_call returned neither tool_calls nor parseable ToolCall JSON")
+    }
+
+    /// Tier 2: Slow smart planning / visual grounding / stuck recovery (`reasoning_effort = high/xhigh`).
+    pub async fn smart_plan_or_recover(
+        &self,
+        messages: &[Value],
+        hard_recovery: bool,
+    ) -> Result<(RecoveryPlan, LLMUsage)> {
+        let url = format!("{}/chat/completions", self.base());
+        let effort = if hard_recovery {
+            &self.cfg.hard_recovery_effort
+        } else {
+            &self.cfg.smart_reasoning_effort
+        };
+        let max_tokens = if hard_recovery {
+            self.cfg.hard_recovery_max_tokens
+        } else {
+            self.cfg.smart_max_tokens
+        };
+
+        let body = json!({
+            "model": self.cfg.model,
+            "messages": messages,
+            "temperature": self.cfg.smart_temperature,
+            "top_p": 0.9,
+            "max_tokens": max_tokens,
+            "reasoning_effort": effort,
+            "chat_template_kwargs": {
+                "preserve_thinking": self.cfg.preserve_thinking
+            }
+        });
+
+        let started = Instant::now();
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.cfg.api_key)
+            .json(&body)
+            .send()
+            .await
+            .context("Qwen4 smart_plan_or_recover HTTP request failed")?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("Qwen4 smart_plan_or_recover failed ({code}): {text}");
+        }
+        let v: Value = resp
+            .json()
+            .await
+            .context("Qwen4 smart_plan_or_recover invalid JSON")?;
+        let usage = extract_usage(&v, started.elapsed().as_millis() as u64);
+
+        let content = v
+            .pointer("/choices/0/message/content")
+            .and_then(|s| s.as_str())
+            .context("Qwen4 smart response missing choices[0].message.content")?;
+        let cleaned = strip_json_fences(content);
+        let plan: RecoveryPlan = serde_json::from_str(&cleaned)
+            .with_context(|| format!("Failed to deserialize RecoveryPlan from: {cleaned}"))?;
+
+        Ok((plan, usage))
+    }
+}
+
+fn extract_usage(v: &Value, latency_ms: u64) -> LLMUsage {
+    let prompt_tokens = v
+        .pointer("/usage/prompt_tokens")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let completion_tokens = v
+        .pointer("/usage/completion_tokens")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    let cached_tokens = v
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(|n| n.as_u64())
+        .unwrap_or(0);
+    LLMUsage {
+        prompt_tokens,
+        cached_tokens,
+        completion_tokens,
+        latency_ms,
+    }
+}
+
+pub fn strip_json_fences(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let rest = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        if let Some(end) = rest.rfind("```") {
+            return rest[..end].trim().to_string();
+        }
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if end > start {
+            return trimmed[start..=end].to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::RecoveryStrategy;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_qwen4() -> (String, tokio::sync::mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let _ = tx.send(req.clone()).await;
+
+                let body = if req.contains("\"tool_choice\":\"required\"") {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "type_text",
+                                        "arguments": "{\"text\":\"hello\",\"press_enter\":true}"
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 1800,
+                            "completion_tokens": 32,
+                            "prompt_tokens_details": {"cached_tokens": 820}
+                        }
+                    })
+                    .to_string()
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "```json\n{\"diagnosis\":\"Need search\",\"strategy\":\"DELEGATE_S1\",\"override_action\":null,\"subgoals\":[{\"id\":\"sg1\",\"description\":\"Click Search\",\"target_app\":\"firefox\",\"done_when\":\"Search focused\",\"max_s1_steps\":6,\"status\":\"pending\"}],\"hints_for_s1\":\"Click id 1\"}\n```"
+                            }
+                        }],
+                        "usage": {
+                            "prompt_tokens": 2200,
+                            "completion_tokens": 90,
+                            "prompt_tokens_details": {"cached_tokens": 900}
+                        }
+                    })
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/v1"), rx)
+    }
+
+    #[tokio::test]
+    async fn fast_tool_call_and_smart_recovery_payloads() {
+        let (base_url, mut rx) = spawn_mock_qwen4().await;
+        let cfg = Qwen4Config {
+            base_url,
+            ..Default::default()
+        };
+        let client = Qwen4Client::new(cfg).unwrap();
+
+        let (tc, usage) = client
+            .fast_tool_call(&[json!({"role": "user", "content": "type hello"})])
+            .await
+            .unwrap();
+        assert_eq!(tc.tool, "type_text");
+        assert_eq!(usage.cached_tokens, 820);
+        let req1 = rx.recv().await.unwrap();
+        assert!(req1.contains("\"reasoning_effort\":\"low\""));
+        assert!(req1.contains("\"preserve_thinking\":false"));
+
+        let (plan, usage2) = client
+            .smart_plan_or_recover(&[json!({"role": "user", "content": "recover"})], true)
+            .await
+            .unwrap();
+        assert_eq!(plan.strategy, RecoveryStrategy::DelegateS1);
+        assert_eq!(plan.subgoals.len(), 1);
+        assert_eq!(usage2.cached_tokens, 900);
+        let req2 = rx.recv().await.unwrap();
+        assert!(req2.contains("\"reasoning_effort\":\"xhigh\""));
+    }
+}
