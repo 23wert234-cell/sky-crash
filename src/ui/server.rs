@@ -1500,13 +1500,177 @@ fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
     Some((full_url, display))
 }
 
+/// Common local Linux/Hyprland app aliases mapped to `(display_name, candidate_binaries)`.
+const APP_ALIASES: &[(&str, &str, &[&str])] = &[
+    ("terminal", "Terminal", &["kitty", "konsole", "foot", "alacritty", "wezterm"]),
+    ("kitty", "Kitty", &["kitty"]),
+    ("konsole", "Konsole", &["konsole"]),
+    ("foot", "Foot", &["foot"]),
+    ("alacritty", "Alacritty", &["alacritty"]),
+    ("browser", "Browser", &["helium-browser", "helium", "chromium", "firefox", "brave"]),
+    ("helium", "Helium", &["helium-browser", "helium"]),
+    ("firefox", "Firefox", &["firefox"]),
+    ("chromium", "Chromium", &["chromium"]),
+    ("brave", "Brave", &["brave"]),
+    ("files", "Files", &["dolphin", "thunar", "nautilus", "nemo"]),
+    ("file manager", "Files", &["dolphin", "thunar", "nautilus", "nemo"]),
+    ("dolphin", "Dolphin", &["dolphin"]),
+    ("thunar", "Thunar", &["thunar"]),
+    ("nautilus", "Files", &["nautilus"]),
+    ("code", "VS Code", &["code", "codium"]),
+    ("vscode", "VS Code", &["code", "codium"]),
+    ("vs code", "VS Code", &["code", "codium"]),
+    ("feishin", "Feishin", &["feishin"]),
+    ("spotify", "Spotify", &["spotify"]),
+    ("discord", "Discord", &["discord", "vesktop", "webcord"]),
+    ("steam", "Steam", &["steam"]),
+    ("obs", "OBS Studio", &["obs"]),
+    ("calculator", "Calculator", &["kcalc", "gnome-calculator", "qalculate-gtk", "galculator"]),
+    ("settings", "Settings", &["systemsettings", "gnome-control-center"]),
+    ("proton vpn", "Proton VPN", &["protonvpn-app"]),
+    ("protonvpn", "Proton VPN", &["protonvpn-app"]),
+];
+
+/// Return `true` when the user asks to update/upgrade the OS packages.
+fn try_is_system_update(goal: &str) -> bool {
+    let lower = goal
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ','))
+        .to_lowercase();
+    let triggers = [
+        "update my system",
+        "update system",
+        "update the system",
+        "system update",
+        "upgrade my system",
+        "upgrade system",
+        "update arch",
+        "upgrade arch",
+        "update packages",
+        "run pacman -syu",
+        "pacman -syu",
+        "yay -syu",
+        "paru -syu",
+    ];
+    triggers.iter().any(|t| lower == *t || lower.contains(t))
+}
+
+/// Match explicit app launch commands like `"open kitty"`, `"launch terminal"`, `"open up code"`.
+fn try_extract_open_app(goal: &str) -> Option<(&'static str, &'static [&'static str])> {
+    let lower = goal
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '?' | '!' | ','))
+        .trim()
+        .to_lowercase();
+    let prefixes = ["open up ", "open ", "launch ", "start ", "run "];
+    let rest = prefixes.iter().find_map(|p| lower.strip_prefix(p))?.trim();
+    let rest = rest.strip_prefix("the ").map(str::trim).unwrap_or(rest);
+    APP_ALIASES
+        .iter()
+        .find(|(alias, _, _)| *alias == rest)
+        .map(|(_, display, bins)| (*display, *bins))
+}
+
+/// Spawn the first installed binary from `candidates` detached from Sky Crash.
+fn spawn_first_available(candidates: &[&str]) -> Option<&'static str> {
+    for &bin in candidates {
+        if Command::new(bin)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Some(match bin {
+                "kitty" => "kitty",
+                "konsole" => "konsole",
+                "foot" => "foot",
+                "alacritty" => "alacritty",
+                "wezterm" => "wezterm",
+                _ => "app",
+            });
+        }
+    }
+    None
+}
+
+/// Launch a visible terminal running the system updater so the user can review and enter sudo.
+fn spawn_system_update_terminal() -> Option<&'static str> {
+    let cmd = "if command -v paru >/dev/null 2>&1; then paru -Syu; elif command -v yay >/dev/null 2>&1; then yay -Syu; elif command -v pacman >/dev/null 2>&1; then sudo pacman -Syu; elif command -v apt >/dev/null 2>&1; then sudo apt update && sudo apt upgrade; elif command -v dnf >/dev/null 2>&1; then sudo dnf upgrade; else echo 'No supported package manager found'; fi; echo; read -rp 'Press Enter to close...' _";
+    let term_args: &[(&str, &[&str])] = &[
+        ("kitty", &["sh", "-lc", cmd]),
+        ("konsole", &["-e", "sh", "-lc", cmd]),
+        ("foot", &["sh", "-lc", cmd]),
+        ("alacritty", &["-e", "sh", "-lc", cmd]),
+        ("wezterm", &["start", "--", "sh", "-lc", cmd]),
+    ];
+    for &(term, args) in term_args {
+        if Command::new(term)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            return Some(term);
+        }
+    }
+    None
+}
+
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
     let cfg = state.cfg.read().await.clone();
     push_log(&state, "INFO", "RUN", format!("Input: \"{}\"", req.goal)).await;
 
-    // 0. Ultra-fast direct URL reflex (< 50 ms, zero LLM wait, zero EMPTY_A11Y_TREE error!)
+    // 0a. Safe system update reflex: opens a visible terminal so the user reviews & enters sudo.
+    if try_is_system_update(&req.goal) {
+        if let Some(term) = spawn_system_update_terminal() {
+            let reply = format!("Opened {term} to update your system.");
+            push_log(&state, "INFO", "FAST", format!("Launched system update in {term}")).await;
+            let _ = state.events_tx.send(
+                json!({
+                    "type": "run_finished",
+                    "status": "Done",
+                    "summary": reply,
+                    "steps": 1,
+                    "d1_steps": 1,
+                    "qwen4_fast_steps": 0,
+                    "qwen4_smart_steps": 0
+                })
+                .to_string(),
+            );
+            speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
+            return;
+        }
+        push_log(&state, "ERR", "FAST", "No supported terminal found for system update".to_string()).await;
+    }
+
+    // 0b. Ultra-fast local app launcher reflex (< 50 ms, zero LLM wait)
+    if let Some((display, bins)) = try_extract_open_app(&req.goal) {
+        if spawn_first_available(bins).is_some() {
+            let reply = format!("Opening {display}.");
+            push_log(&state, "INFO", "FAST", format!("Launched app: {display} ({bins:?})")).await;
+            let _ = state.events_tx.send(
+                json!({
+                    "type": "run_finished",
+                    "status": "Done",
+                    "summary": reply,
+                    "steps": 1,
+                    "d1_steps": 1,
+                    "qwen4_fast_steps": 0,
+                    "qwen4_smart_steps": 0
+                })
+                .to_string(),
+            );
+            speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
+            return;
+        }
+    }
+
+    // 0c. Ultra-fast direct URL reflex (< 50 ms, zero LLM wait, zero EMPTY_A11Y_TREE error!)
     if let Some((url, display)) = try_extract_open_url(&req.goal) {
         let spawn_ok = Command::new("xdg-open")
             .arg(&url)
@@ -1817,6 +1981,22 @@ mod tests {
         );
         assert_eq!(try_extract_open_url("hello there"), None);
         assert_eq!(try_extract_open_url("check youtube.com later"), None);
+    }
+
+    #[test]
+    fn fast_app_and_system_update_reflexes() {
+        assert_eq!(try_extract_open_app("open kitty").map(|x| x.0), Some("Kitty"));
+        assert_eq!(
+            try_extract_open_app("Launch terminal.").map(|x| x.0),
+            Some("Terminal")
+        );
+        assert_eq!(try_extract_open_app("open up code").map(|x| x.0), Some("VS Code"));
+        assert_eq!(try_extract_open_app("open unknownthing123"), None);
+
+        assert!(try_is_system_update("update my system"));
+        assert!(try_is_system_update("Upgrade Arch."));
+        assert!(try_is_system_update("run pacman -Syu"));
+        assert!(!try_is_system_update("hello there"));
     }
 
     #[test]
