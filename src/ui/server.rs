@@ -1329,7 +1329,8 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
 
     if is_chat {
         let mut screen_ctx = None;
-        if asks_about_screen(&req.goal) {
+        let mut screenshot_uri = None;
+        if asks_about_screen(&req.goal) || req.vision {
             if let Ok(comp) = create_compositor_adapter(&cfg) {
                 if let Ok(win) = comp.get_active_window().await {
                     let ext = AtsPiExtractor::new(cfg.perception.clone());
@@ -1338,11 +1339,33 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                         "Window: {} ({})\nUI:\n{}",
                         win.title, win.app_class, snap.ui_dsl
                     ));
+                    match capture_window_vision(&win, &snap.elements, &cfg.vision).await {
+                        Ok(frame) => {
+                            push_log(
+                                &state,
+                                "INFO",
+                                "VISION",
+                                format!(
+                                    "Captured {}x{} screenshot ({}ms) for screen Q&A",
+                                    frame.scaled_width, frame.scaled_height, frame.capture_ms
+                                ),
+                            )
+                            .await;
+                            screenshot_uri = Some(frame.data_uri);
+                        }
+                        Err(e) => {
+                            push_log(&state, "WARN", "VISION", format!("Screenshot skipped: {e}"))
+                                .await;
+                        }
+                    }
                 }
             }
         }
         push_log(&state, "INFO", "QWEN4", "Routed to fast conversational chat mode").await;
-        match qwen4.chat_reply(&req.goal, screen_ctx.as_deref()).await {
+        match qwen4
+            .chat_reply(&req.goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
+            .await
+        {
             Ok((reply, usage)) => {
                 push_log(
                     &state,

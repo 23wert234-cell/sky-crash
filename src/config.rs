@@ -88,8 +88,8 @@ impl Default for Qwen4Config {
             fast_temperature: 0.0,
             smart_temperature: 0.2,
             fast_max_tokens: 200,
-            smart_max_tokens: 1024,
-            hard_recovery_max_tokens: 2048,
+            smart_max_tokens: 3072,
+            hard_recovery_max_tokens: 4096,
             timeout_s: 30.0,
             supports_vision: true,
         }

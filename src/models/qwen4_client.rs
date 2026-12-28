@@ -45,20 +45,34 @@ impl Qwen4Client {
     }
 
     /// Fast conversational reply for greetings/questions (does NOT invoke desktop automation tools).
-    pub async fn chat_reply(&self, user_message: &str, screen_context: Option<&str>) -> Result<(String, LLMUsage)> {
+    /// When `screenshot_data_uri` is provided, sends a multimodal vision message so Qwen4 can read
+    /// the actual screen (e.g. Discord chats, browsers, terminals).
+    pub async fn chat_reply(
+        &self,
+        user_message: &str,
+        screen_context: Option<&str>,
+        screenshot_data_uri: Option<&str>,
+    ) -> Result<(String, LLMUsage)> {
         let url = format!("{}/chat/completions", self.base());
-        let user_content = match screen_context {
+        let text_prompt = match screen_context {
             Some(ctx) if !ctx.trim().is_empty() => {
                 format!("USER QUESTION: {user_message}\n\nCURRENT ACTIVE WINDOW:\n{ctx}")
             }
             _ => user_message.to_string(),
+        };
+        let user_content: Value = match screenshot_data_uri {
+            Some(uri) if self.cfg.supports_vision && !uri.is_empty() => json!([
+                { "type": "text", "text": text_prompt },
+                { "type": "image_url", "image_url": { "url": uri } }
+            ]),
+            _ => Value::String(text_prompt),
         };
         let body = json!({
             "model": self.cfg.model,
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are Sky Crash, a concise local Linux desktop assistant. Reply directly to the user in 1 to 2 natural spoken sentences. Never talk about 'the GOAL', never output meta-commentary, XML tags, tool JSON, or markdown."
+                    "content": "You are Sky Crash, a concise local Linux desktop assistant. Reply directly to the user in 1 to 3 natural spoken sentences. Never talk about 'the GOAL', never output meta-commentary, XML tags, tool JSON, or markdown."
                 },
                 {
                     "role": "user",
@@ -66,7 +80,7 @@ impl Qwen4Client {
                 }
             ],
             "temperature": 0.4,
-            "max_tokens": 160,
+            "max_tokens": 220,
             "reasoning_effort": "none",
             "chat_template_kwargs": {
                 "enable_thinking": false,
@@ -194,9 +208,9 @@ impl Qwen4Client {
             &self.cfg.smart_reasoning_effort
         };
         let max_tokens = if hard_recovery {
-            self.cfg.hard_recovery_max_tokens
+            self.cfg.hard_recovery_max_tokens.max(4096)
         } else {
-            self.cfg.smart_max_tokens
+            self.cfg.smart_max_tokens.max(3072)
         };
 
         let body = json!({
@@ -237,10 +251,50 @@ impl Qwen4Client {
             .context("Qwen4 smart response missing choices[0].message.content")?;
         let cleaned = strip_json_fences(content);
         let plan: RecoveryPlan = serde_json::from_str(&cleaned)
+            .or_else(|_| serde_json::from_str(&repair_truncated_json(&cleaned)))
             .with_context(|| format!("Failed to deserialize RecoveryPlan from: {cleaned}"))?;
 
         Ok((plan, usage))
     }
+}
+
+/// Balance any missing closing `]` / `}` on truncated JSON responses from reasoning models.
+fn repair_truncated_json(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches(',');
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_str = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut repaired = s.to_string();
+    if in_str {
+        repaired.push('"');
+    }
+    while let Some(close) = stack.pop() {
+        repaired.push(close);
+    }
+    repaired
 }
 
 fn extract_usage(v: &Value, latency_ms: u64) -> LLMUsage {
