@@ -11,3 +11,4 @@ pub mod perception;
 pub mod safety;
 pub mod telemetry;
 pub mod types;
+pub mod ui;

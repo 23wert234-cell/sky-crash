@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sky Crash — Local Wayland Mission Control</title>
+<style>
+  :root {
+    --bg: #07090f;
+    --panel: rgba(16, 21, 34, 0.78);
+    --panel-solid: #101522;
+    --border: rgba(148, 163, 184, 0.14);
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --cyan: #22d3ee;
+    --violet: #a78bfa;
+    --amber: #fbbf24;
+    --emerald: #34d399;
+    --rose: #fb7185;
+    --glow: 0 0 28px rgba(34, 211, 238, 0.14);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at 12% 10%, rgba(34,211,238,0.10), transparent 38%),
+                radial-gradient(circle at 88% 15%, rgba(167,139,250,0.10), transparent 40%),
+                var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 22px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(7, 9, 15, 0.85);
+    backdrop-filter: blur(14px);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -0.02em; font-size: 1.05rem; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--cyan); box-shadow: 0 0 12px var(--cyan); }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 10px; border-radius: 999px; font-size: 0.76rem; font-weight: 500;
+    background: var(--panel); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill .dot { width: 7px; height: 7px; border-radius: 50%; background: #475569; }
+  .pill.ok { color: #d1fae5; border-color: rgba(52,211,153,0.35); }
+  .pill.ok .dot { background: var(--emerald); box-shadow: 0 0 8px var(--emerald); }
+  .pill.fail { color: #ffe4e6; border-color: rgba(251,113,133,0.35); }
+  .pill.fail .dot { background: var(--rose); }
+
+  main {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 16px;
+    padding: 18px 22px 28px;
+    max-width: 1520px; width: 100%; margin: 0 auto; flex: 1;
+  }
+  @media (max-width: 1080px) { main { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    backdrop-filter: blur(12px);
+    display: flex; flex-direction: column; gap: 12px;
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); font-weight: 600;
+  }
+
+  /* Command Bar */
+  .cmd-wrap { grid-column: 1 / -1; box-shadow: var(--glow); }
+  .cmd-row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .cmd-input {
+    flex: 1; min-width: 260px;
+    background: rgba(7, 9, 15, 0.85); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; font-size: 0.96rem; outline: none;
+  }
+  .cmd-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(34,211,238,0.14); }
+
+  button {
+    border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 15px; font-weight: 600; font-size: 0.86rem; cursor: pointer;
+    background: #172033; color: var(--text); transition: all 0.14s ease;
+  }
+  button:hover { filter: brightness(1.14); transform: translateY(-1px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+  .btn-primary { background: linear-gradient(135deg, #06b6d4, #6366f1); border: none; color: #fff; }
+  .btn-voice { background: linear-gradient(135deg, #7c3aed, #ec4899); border: none; color: #fff; }
+  .btn-stop { background: linear-gradient(135deg, #e11d48, #be123c); border: none; color: #fff; }
+  .btn-sm { padding: 6px 10px; font-size: 0.78rem; border-radius: 8px; }
+
+  .toggles { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; font-size: 0.82rem; color: var(--muted); }
+  .toggles label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+
+  /* KPI Strip */
+  .kpis { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 780px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  .kpi {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px;
+  }
+  .kpi .k-label { font-size: 0.74rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi .k-val { font-size: 1.45rem; font-weight: 700; margin-top: 4px; }
+  .k-cyan { color: var(--cyan); } .k-violet { color: var(--violet); }
+  .k-emerald { color: var(--emerald); } .k-amber { color: var(--amber); }
+
+  /* Timeline */
+  .timeline { display: flex; flex-direction: column; gap: 9px; max-height: 460px; overflow-y: auto; padding-right: 4px; }
+  .step-item {
+    background: rgba(7, 9, 15, 0.7); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .step-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .badge {
+    font-size: 0.7rem; font-weight: 700; padding: 2px 8px; border-radius: 6px; text-transform: uppercase;
+  }
+  .b-d1 { background: rgba(34,211,238,0.16); color: var(--cyan); border: 1px solid rgba(34,211,238,0.35); }
+  .b-fast { background: rgba(167,139,250,0.16); color: var(--violet); border: 1px solid rgba(167,139,250,0.35); }
+  .b-smart { background: rgba(251,191,36,0.16); color: var(--amber); border: 1px solid rgba(251,191,36,0.35); }
+  .b-sys { background: rgba(148,163,184,0.16); color: var(--muted); }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
+  .muted { color: var(--muted); font-size: 0.78rem; }
+
+  /* UI-DSL & Elements */
+  pre.dsl {
+    background: rgba(7, 9, 15, 0.85); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; max-height: 290px; overflow: auto; font-size: 0.78rem; line-height: 1.45;
+    color: #cbd5e1; white-space: pre-wrap;
+  }
+
+  /* Voice Studio */
+  .voice-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  select {
+    background: rgba(7,9,15,0.85); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 8px 10px; font-size: 0.84rem;
+  }
+
+  /* Confirm Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(2,6,23,0.75); backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--panel-solid); border: 1px solid rgba(251,113,133,0.45);
+    border-radius: 16px; padding: 20px; max-width: 480px; width: 100%;
+    display: flex; flex-direction: column; gap: 12px; box-shadow: 0 20px 60px rgba(0,0,0,0.6);
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="brand-dot"></span>
+    <span>Sky Crash</span>
+    <span class="muted" style="font-weight:400;">Wayland Mission Control</span>
+  </div>
+  <div class="pills" id="healthPills">
+    <span class="pill" id="p-d1"><span class="dot"></span>d1-omni :8030</span>
+    <span class="pill" id="p-qwen"><span class="dot"></span>Qwen4 :8002</span>
+    <span class="pill" id="p-asr"><span class="dot"></span>Cohere ASR :8010</span>
+    <span class="pill" id="p-tts"><span class="dot"></span>Pokka TTS :8020</span>
+    <span class="pill" id="p-ydo"><span class="dot"></span>ydotoold</span>
+    <button class="btn-sm" onclick="refreshHealth()">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <!-- Command Bar -->
+  <section class="card cmd-wrap">
+    <div class="cmd-row">
+      <input id="goalInput" class="cmd-input" placeholder="Tell Sky Crash what to do on your desktop (e.g. Open Settings and enable Dark Mode)..." onkeydown="if(event.key==='Enter') startRun()" />
+      <button class="btn-voice" id="micBtn" onclick="listenVoice()">Mic (ASR)</button>
+      <button class="btn-primary" id="runBtn" onclick="startRun()">Launch</button>
+      <button class="btn-stop" onclick="triggerStop()">STOP</button>
+    </div>
+    <div class="toggles">
+      <label><input type="checkbox" id="optPlanFirst" /> Plan First (Qwen4 Tier 2)</label>
+      <label><input type="checkbox" id="optVision" /> Force Vision</label>
+      <label><input type="checkbox" id="optVoice" /> Voice Feedback (Pokka TTS)</label>
+      <label><input type="checkbox" id="optDestructive" /> Allow Destructive</label>
+      <span id="runStatus" class="muted" style="margin-left:auto;">Idle</span>
+    </div>
+  </section>
+
+  <!-- KPI Strip -->
+  <section class="kpis">
+    <div class="kpi"><div class="k-label">Tier 0 Reflex (d1-omni)</div><div class="k-val k-cyan" id="kpiD1">0</div></div>
+    <div class="kpi"><div class="k-label">Tier 1 Qwen4 Fast</div><div class="k-val k-violet" id="kpiFast">0</div></div>
+    <div class="kpi"><div class="k-label">Tier 2 Qwen4 Smart</div><div class="k-val k-amber" id="kpiSmart">0</div></div>
+    <div class="kpi"><div class="k-label">Total Steps</div><div class="k-val k-emerald" id="kpiTotal">0</div></div>
+  </section>
+
+  <!-- Left: Live 3-Tier Execution Stream -->
+  <section class="card">
+    <div class="card-title">
+      <span>Live 3-Tier Execution Stream</span>
+      <button class="btn-sm" onclick="clearTimeline()">Clear</button>
+    </div>
+    <div class="timeline" id="timeline">
+      <div class="muted">No steps yet. Enter a goal above or click Mic (ASR) to start.</div>
+    </div>
+  </section>
+
+  <!-- Right: AT-SPI2 Inspector + Voice Studio -->
+  <div style="display:flex; flex-direction:column; gap:16px;">
+    <section class="card">
+      <div class="card-title">
+        <span>AT-SPI2 UI-DSL v1 Inspector</span>
+        <button class="btn-sm" onclick="dumpUI()">Dump Active Window</button>
+      </div>
+      <div class="muted" id="uiMeta">Click "Dump Active Window" to inspect live Wayland AT-SPI2 elements.</div>
+      <pre class="dsl mono" id="uiDsl">Waiting for snapshot...</pre>
+    </section>
+
+    <section class="card">
+      <div class="card-title">
+        <span>Pokka 1.0 Voice Studio (:8020)</span>
+        <button class="btn-sm" onclick="loadVoices()">Load Voices</button>
+      </div>
+      <div class="voice-row">
+        <select id="voiceSelect"><option value="alloy">alloy (default)</option></select>
+        <input id="ttsText" class="cmd-input" style="min-width:140px; padding:8px 10px; font-size:0.84rem;" value="Sky Crash systems online." />
+        <button class="btn-sm btn-primary" onclick="testSpeak()">Speak</button>
+      </div>
+      <div class="muted" id="ttsStatus">Streams 24 kHz mono PCM directly to PipeWire.</div>
+    </section>
+  </div>
+</main>
+
+<!-- High-Risk Confirmation Modal -->
+<div class="modal-backdrop" id="confirmModal">
+  <div class="modal">
+    <div style="font-weight:700; color:var(--rose); font-size:1.05rem;">High-Risk Action Confirmation</div>
+    <div class="mono" id="confirmAction"></div>
+    <div class="muted" id="confirmReason"></div>
+    <div style="display:flex; gap:10px; justify-content:flex-end; margin-top:8px;">
+      <button class="btn-stop" onclick="sendConfirm(false, true)">Abort Run</button>
+      <button onclick="sendConfirm(false, false)">Deny Step</button>
+      <button class="btn-primary" onclick="sendConfirm(true, false)">Approve</button>
+    </div>
+  </div>
+</div>
+
+<script>
+let d1Count = 0, fastCount = 0, smartCount = 0, totalCount = 0;
+
+function setPill(id, ok) {
+  const el = document.getElementById(id);
+  el.classList.remove('ok', 'fail');
+  el.classList.add(ok ? 'ok' : 'fail');
+}
+
+async function refreshHealth() {
+  try {
+    const r = await fetch('/api/health');
+    const d = await r.json();
+    setPill('p-d1', d.d1_omni);
+    setPill('p-qwen', d.qwen4);
+    setPill('p-asr', d.asr);
+    setPill('p-tts', d.tts);
+    setPill('p-ydo', d.ydotoold);
+  } catch (e) { console.error(e); }
+}
+
+async function dumpUI() {
+  document.getElementById('uiMeta').textContent = 'Querying compositor + AT-SPI2...';
+  try {
+    const r = await fetch('/api/dump-ui');
+    const d = await r.json();
+    if (d.error) {
+      document.getElementById('uiMeta').textContent = 'Error: ' + d.error;
+      return;
+    }
+    document.getElementById('uiMeta').textContent =
+      `app=${d.window.app_class} · elements=${d.elements.length} · a11y=${d.a11y_available} · ${d.extract_ms}ms · space=${d.coord_space}`;
+    document.getElementById('uiDsl').textContent = d.ui_dsl || '(empty)';
+  } catch (e) {
+    document.getElementById('uiMeta').textContent = 'Failed: ' + e;
+  }
+}
+
+async function startRun() {
+  const goal = document.getElementById('goalInput').value.trim();
+  if (!goal) return;
+  document.getElementById('runBtn').disabled = true;
+  document.getElementById('runStatus').textContent = 'Running...';
+  addEventCard('sys', 'RUN START', goal, '');
+  try {
+    await fetch('/api/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        goal,
+        plan_first: document.getElementById('optPlanFirst').checked,
+        vision: document.getElementById('optVision').checked,
+        voice: document.getElementById('optVoice').checked,
+        allow_destructive: document.getElementById('optDestructive').checked
+      })
+    });
+  } catch (e) {
+    addEventCard('sys', 'ERROR', String(e), '');
+    document.getElementById('runBtn').disabled = false;
+  }
+}
+
+async function triggerStop() {
+  await fetch('/api/stop', { method: 'POST' });
+  document.getElementById('runStatus').textContent = 'STOP triggered';
+  addEventCard('sys', 'KILL-SWITCH', 'Emergency stop sentinel triggered.', '');
+}
+
+async function listenVoice() {
+  const btn = document.getElementById('micBtn');
+  btn.disabled = true; btn.textContent = 'Listening...';
+  try {
+    const r = await fetch('/api/voice/listen', { method: 'POST' });
+    const d = await r.json();
+    if (d.transcript) {
+      document.getElementById('goalInput').value = d.transcript;
+      addEventCard('d1', 'COHERE ASR', d.transcript, 'Captured from PipeWire');
+    } else if (d.error) {
+      addEventCard('sys', 'ASR WARN', d.error, '');
+    }
+  } finally {
+    btn.disabled = false; btn.textContent = 'Mic (ASR)';
+  }
+}
+
+async function loadVoices() {
+  const r = await fetch('/api/voices');
+  const d = await r.json();
+  const sel = document.getElementById('voiceSelect');
+  const list = Array.isArray(d) ? d : (d.voices || []);
+  if (list.length) {
+    sel.innerHTML = '';
+    for (const v of list) {
+      const name = typeof v === 'string' ? v : (v.id || v.name || 'alloy');
+      const opt = document.createElement('option');
+      opt.value = name; opt.textContent = name;
+      sel.appendChild(opt);
+    }
+    document.getElementById('ttsStatus').textContent = `Loaded ${list.length} Pokka voices.`;
+  }
+}
+
+async function testSpeak() {
+  const text = document.getElementById('ttsText').value.trim();
+  const voice = document.getElementById('voiceSelect').value;
+  document.getElementById('ttsStatus').textContent = 'Streaming to PipeWire...';
+  const r = await fetch('/api/tts/test', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ text, voice })
+  });
+  const d = await r.json();
+  document.getElementById('ttsStatus').textContent = d.ok ? 'Spoke successfully.' : ('Error: ' + d.error);
+}
+
+async function sendConfirm(approved, abort_run) {
+  document.getElementById('confirmModal').classList.remove('open');
+  await fetch('/api/confirm', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({ approved, abort_run })
+  });
+}
+
+function clearTimeline() {
+  document.getElementById('timeline').innerHTML = '';
+  d1Count = fastCount = smartCount = totalCount = 0;
+  updateKpis();
+}
+
+function updateKpis() {
+  document.getElementById('kpiD1').textContent = d1Count;
+  document.getElementById('kpiFast').textContent = fastCount;
+  document.getElementById('kpiSmart').textContent = smartCount;
+  document.getElementById('kpiTotal').textContent = totalCount;
+}
+
+function addEventCard(kind, badgeText, mainText, metaText) {
+  const tl = document.getElementById('timeline');
+  if (tl.children.length === 1 && tl.children[0].classList.contains('muted')) tl.innerHTML = '';
+  const cls = kind === 'd1' ? 'b-d1' : kind === 'fast' ? 'b-fast' : kind === 'smart' ? 'b-smart' : 'b-sys';
+  const div = document.createElement('div');
+  div.className = 'step-item';
+  div.innerHTML = `<div class="step-top"><span class="badge ${cls}">${badgeText}</span><span class="muted">${metaText}</span></div><div class="mono">${mainText}</div>`;
+  tl.prepend(div);
+}
+
+// Connect SSE stream
+const ev = new EventSource('/api/events');
+ev.onmessage = (msg) => {
+  try {
+    const data = JSON.parse(msg.data);
+    if (data.type === 'step') {
+      totalCount++;
+      let kind = 'd1';
+      if (data.tier === 'd1_omni') { d1Count++; kind = 'd1'; }
+      else if (data.tier === 'qwen4_fast') { fastCount++; kind = 'fast'; }
+      else { smartCount++; kind = 'smart'; }
+      updateKpis();
+      addEventCard(
+        kind,
+        `Step ${data.step} · ${data.tier}`,
+        `${data.action_summary} → ${data.result}`,
+        `${data.diff_summary} · infer ${data.infer_ms}ms · cache ${data.cached_tokens} tok`
+      );
+    } else if (data.type === 'run_finished') {
+      document.getElementById('runBtn').disabled = false;
+      document.getElementById('runStatus').textContent = `${data.status}: ${data.summary}`;
+      addEventCard('sys', `FINISHED (${data.status})`, data.summary, `d1=${data.d1_steps} fast=${data.qwen4_fast_steps} smart=${data.qwen4_smart_steps}`);
+    } else if (data.type === 'confirm_request') {
+      document.getElementById('confirmAction').textContent = data.action_summary;
+      document.getElementById('confirmReason').textContent = data.reason;
+      document.getElementById('confirmModal').classList.add('open');
+    }
+  } catch (e) { console.error(e); }
+};
+
+refreshHealth();
+</script>
+</body>
+</html>
