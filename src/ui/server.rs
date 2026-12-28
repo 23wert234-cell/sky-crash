@@ -1350,7 +1350,8 @@ async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_ena
 }
 
 /// Instant fast-path for explicit URL / website navigation commands like
-/// `"go to chatgpt.com"`, `"open youtube.com"`, or `"navigate to https://github.com/..."`.
+/// `"go to chatgpt.com"`, `"open youtube.com"`, `"navigate to https://github.com/..."`,
+/// or a bare domain/URL like `"youtube.com"`.
 fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
     let lower = goal.trim().to_lowercase();
     let prefixes = [
@@ -1361,7 +1362,12 @@ fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
         "take me to ",
         "launch ",
     ];
-    let rest = prefixes.iter().find_map(|p| lower.strip_prefix(p))?.trim();
+    let matched_prefix = prefixes.iter().find_map(|p| lower.strip_prefix(p));
+    let rest = matched_prefix.map(str::trim).unwrap_or(lower.as_str());
+    // Without an action prefix, only trigger on a standalone domain or URL token.
+    if matched_prefix.is_none() && rest.split_whitespace().count() != 1 {
+        return None;
+    }
     // Grab the first token that looks like a domain or http(s) URL
     let token = rest
         .split_whitespace()
@@ -1691,7 +1697,12 @@ mod tests {
                 "github.com/23wert234-cell/sky-crash".to_string()
             ))
         );
+        assert_eq!(
+            try_extract_open_url("youtube.com"),
+            Some(("https://youtube.com".to_string(), "youtube.com".to_string()))
+        );
         assert_eq!(try_extract_open_url("hello there"), None);
+        assert_eq!(try_extract_open_url("check youtube.com later"), None);
     }
 
     #[test]
