@@ -1275,10 +1275,30 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
     Ok(())
 }
 
+/// Keep spoken TTS replies crisp and brief like real speech (first sentence, max `max_words`).
+fn trim_for_speech(text: &str, max_words: usize) -> String {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return String::new();
+    }
+    let first_sent = clean
+        .split_inclusive(['.', '!', '?'])
+        .next()
+        .unwrap_or(clean)
+        .trim();
+    let words: Vec<&str> = first_sent.split_whitespace().collect();
+    if words.len() <= max_words {
+        first_sent.to_string()
+    } else {
+        format!("{}...", words[..max_words].join(" "))
+    }
+}
+
 async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_enabled: bool, text: &str) {
     if !voice_enabled || !cfg.audio.tts.enabled || text.trim().is_empty() {
         return;
     }
+    let spoken = trim_for_speech(text, 18);
     // Cancel any previous speech before starting a new utterance
     cancel_active_speech(state).await;
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1286,12 +1306,12 @@ async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_ena
 
     let _ = state
         .events_tx
-        .send(json!({"type": "speaking", "text": text}).to_string());
-    push_log(state, "INFO", "TTS", format!("Speaking: \"{text}\"")).await;
+        .send(json!({"type": "speaking", "text": spoken}).to_string());
+    push_log(state, "INFO", "TTS", format!("Speaking: \"{spoken}\"")).await;
     match PokkaTTSClient::new(cfg.audio.tts.clone()) {
         Ok(tts) => {
             if let Err(e) = tts
-                .speak_cancellable(text, None, Some(Arc::clone(&cancel_flag)))
+                .speak_cancellable(&spoken, None, Some(Arc::clone(&cancel_flag)))
                 .await
             {
                 if !cancel_flag.load(Ordering::Relaxed) {

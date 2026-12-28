@@ -18,9 +18,11 @@ use tokio::sync::{broadcast, mpsc};
 
 pub const LAYER_HUD_WIDTH: u32 = 580;
 pub const LAYER_HUD_COMPACT_H: u32 = 64;
+pub const LAYER_HUD_NOTCH_W: u32 = 160;
+pub const LAYER_HUD_NOTCH_H: u32 = 10;
 pub const LAYER_HUD_DRAWER_H: u32 = 228;
 pub const LAYER_HUD_CONFIRM_H: u32 = 158;
-pub const LAYER_HUD_TOP_MARGIN: i32 = 12;
+pub const LAYER_HUD_TOP_MARGIN: i32 = 6;
 
 /// Commands sent from the native Wayland HUD thread into the async Sky Crash runtime.
 #[derive(Debug, Clone)]
@@ -115,6 +117,8 @@ struct HudUiState {
     confirm_summary: Option<String>,
     steps: VecDeque<StepLine>,
     hover: HitZone,
+    pointer_inside: bool,
+    last_active_at: Instant,
     pointer_x: f32,
     pointer_y: f32,
     last_click_at: Option<Instant>,
@@ -153,6 +157,8 @@ impl HudUiState {
             confirm_summary: None,
             steps: VecDeque::with_capacity(8),
             hover: HitZone::None,
+            pointer_inside: false,
+            last_active_at: Instant::now(),
             pointer_x: -1.0,
             pointer_y: -1.0,
             last_click_at: None,
@@ -308,13 +314,25 @@ impl HudUiState {
         self.steps.push_back(line);
     }
 
-    fn desired_height(&self) -> u32 {
+    fn is_collapsed(&self) -> bool {
+        !self.pointer_inside
+            && !self.focused
+            && !self.drawer_open
+            && self.confirm_summary.is_none()
+            && self.input.is_empty()
+            && matches!(self.mode, HudVisualMode::Idle | HudVisualMode::Done)
+            && self.last_active_at.elapsed() >= Duration::from_millis(650)
+    }
+
+    fn desired_size(&self) -> (u32, u32) {
         if self.confirm_summary.is_some() {
-            LAYER_HUD_CONFIRM_H
+            (LAYER_HUD_WIDTH, LAYER_HUD_CONFIRM_H)
         } else if self.drawer_open {
-            LAYER_HUD_DRAWER_H
+            (LAYER_HUD_WIDTH, LAYER_HUD_DRAWER_H)
+        } else if self.is_collapsed() {
+            (LAYER_HUD_NOTCH_W, LAYER_HUD_NOTCH_H)
         } else {
-            LAYER_HUD_COMPACT_H
+            (LAYER_HUD_WIDTH, LAYER_HUD_COMPACT_H)
         }
     }
 
@@ -641,10 +659,10 @@ pub fn run_native_layer_hud(
             }
         }
 
-        // Resize layer-shell surface if expanded/confirm state changed
-        let target_h = state.desired_height();
-        if wl.configured && wl.height != target_h {
-            let _ = wl.request_resize(LAYER_HUD_WIDTH, target_h);
+        // Resize layer-shell surface smoothly between top-center notch, compact pill, drawer & confirm
+        let (target_w, target_h) = state.desired_size();
+        if wl.configured && (wl.width != target_w || wl.height != target_h) {
+            let _ = wl.request_resize(target_w, target_h);
             state.dirty = true;
         }
 
@@ -686,8 +704,14 @@ pub fn run_native_layer_hud(
                     state.should_quit = true;
                 }
                 WaylandEvent::PointerEnter { x, y } | WaylandEvent::PointerMotion { x, y } => {
+                    let was_inside = state.pointer_inside;
+                    state.pointer_inside = true;
+                    state.last_active_at = Instant::now();
                     state.pointer_x = x as f32;
                     state.pointer_y = y as f32;
+                    if !was_inside {
+                        state.dirty = true;
+                    }
                     let hz = state.hit_test(state.pointer_x, state.pointer_y);
                     if hz != state.hover {
                         state.hover = hz;
@@ -695,12 +719,14 @@ pub fn run_native_layer_hud(
                     }
                 }
                 WaylandEvent::PointerLeave => {
+                    state.pointer_inside = false;
+                    state.last_active_at = Instant::now();
                     state.pointer_x = -1.0;
                     state.pointer_y = -1.0;
                     if state.hover != HitZone::None {
                         state.hover = HitZone::None;
-                        state.dirty = true;
                     }
+                    state.dirty = true;
                 }
                 WaylandEvent::PointerButton {
                     button: BTN_LEFT,
@@ -1490,6 +1516,30 @@ fn render_hud(
     // Subtle neon-purple micro-accent palette (strictly small details only; base stays matte black carbon)
     const NEON_PURPLE: Rgba = Rgba::rgb(168, 85, 247);
     const NEON_PURPLE_HI: Rgba = Rgba::rgb(192, 132, 252);
+
+    // 0. Auto-hidden minimal top-center notch line when idle (blocks zero screen content!)
+    let logical_w = pw as f32 / scale;
+    if st.is_collapsed() || logical_w <= (LAYER_HUD_NOTCH_W + 24) as f32 {
+        let notch_w = (logical_w - 4.0).max(20.0);
+        let notch_h = (ph as f32 / scale - 2.0).clamp(4.0, 8.0);
+        let nx = (logical_w - notch_w) * 0.5;
+        let ny = 1.0;
+        c.fill_round_rect(
+            Rect::new(nx, ny, notch_w, notch_h),
+            notch_h * 0.5,
+            Rgba::rgba(14, 14, 18, 225),
+            Some((Rgba::rgba(72, 72, 82, 200), 0.9)),
+        );
+        // Crisp thin neon-purple center indicator line
+        let line_w = (notch_w * 0.36).max(28.0);
+        c.fill_round_rect(
+            Rect::new((logical_w - line_w) * 0.5, ny + (notch_h - 2.0) * 0.5, line_w, 2.0),
+            1.0,
+            Rgba::rgba(168, 85, 247, 220),
+            None,
+        );
+        return;
+    }
 
     // 1. Main Floating Matte Carbon-Fiber Pill (580 x 64)
     let pill_border = match st.mode {

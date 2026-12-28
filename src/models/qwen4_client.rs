@@ -74,15 +74,15 @@ impl Qwen4Client {
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are Sky Crash, a concise local Linux desktop assistant. Reply directly to the user in 1 to 3 natural spoken sentences. Never talk about 'the GOAL', never output meta-commentary, XML tags, tool JSON, or markdown."
+                    "content": "You are Sky Crash, a concise voice assistant on Linux. Reply in ONE very short natural spoken sentence (maximum 12 words). No filler, no lists, no markdown, no XML, no meta-commentary."
                 },
                 {
                     "role": "user",
                     "content": user_content
                 }
             ],
-            "temperature": 0.4,
-            "max_tokens": 220,
+            "temperature": 0.3,
+            "max_tokens": 64,
             "reasoning_effort": "none",
             "chat_template_kwargs": {
                 "enable_thinking": false,
@@ -544,7 +544,7 @@ mod tests {
         assert_eq!(tc.tool, "type_text");
         assert_eq!(usage.cached_tokens, 820);
         let req1 = rx.recv().await.unwrap();
-        assert!(req1.contains("\"reasoning_effort\":\"low\""));
+        assert!(req1.contains("\"reasoning_effort\":\"none\""));
         assert!(req1.contains("\"preserve_thinking\":false"));
 
         let (plan, usage2) = client
@@ -555,6 +555,6 @@ mod tests {
         assert_eq!(plan.subgoals.len(), 1);
         assert_eq!(usage2.cached_tokens, 900);
         let req2 = rx.recv().await.unwrap();
-        assert!(req2.contains("\"reasoning_effort\":\"xhigh\""));
+        assert!(req2.contains("\"reasoning_effort\":\"medium\""));
     }
 }
