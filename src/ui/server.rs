@@ -351,6 +351,29 @@ pub async fn serve_ui(
     hud_mode: bool,
 ) -> Result<()> {
     let addr = format!("{host}:{port}");
+    let url = if hud_mode {
+        format!("http://{addr}/hud")
+    } else {
+        format!("http://{addr}")
+    };
+
+    // Single-instance check: if Sky Crash server is already running on this port,
+    // simply open/focus the HUD or Console window and exit cleanly (ideal for app launcher clicks!).
+    if TcpStream::connect(&addr).await.is_ok() {
+        if open_window {
+            if hud_mode {
+                configure_hud_overlay(false, false).await;
+                if !enforce_hyprland_hud_by_address(HUD_HEIGHT_COMPACT).await {
+                    launch_app_window(&url, HUD_WIDTH, HUD_HEIGHT_COMPACT, true).await;
+                    configure_hud_overlay(false, true).await;
+                }
+            } else {
+                launch_app_window(&url, 1360, 880, false).await;
+            }
+        }
+        return Ok(());
+    }
+
     let listener = TcpListener::bind(&addr)
         .await
         .with_context(|| format!("Failed to bind Sky Crash UI on {addr}"))?;
@@ -371,11 +394,6 @@ pub async fn serve_ui(
         pending_confirm: Arc::new(Mutex::new(None)),
     };
 
-    let url = if hud_mode {
-        format!("http://{addr}/hud")
-    } else {
-        format!("http://{addr}")
-    };
     println!(
         "Sky Crash {} running at {url}",
         if hud_mode { "Floating HUD" } else { "Carbon Console" }

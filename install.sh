@@ -49,18 +49,43 @@ else
   echo "      Keeping existing config -> $CONFIG_DIR/config.toml"
 fi
 
-# 5. Desktop launcher entry (for Rofi / Fuzzel / Wofi / KDE)
-echo "[4/5] Installing desktop launcher entry..."
-mkdir -p "$APP_DIR"
+# 5. Desktop launcher entries + icon (for Rofi / Fuzzel / Wofi / Walker / KDE / GNOME)
+echo "[4/5] Installing desktop apps & carbon icon..."
+ICON_DIR="$HOME/.local/share/icons/hicolor/scalable/apps"
+mkdir -p "$APP_DIR" "$ICON_DIR"
+cp "$INSTALL_DIR/assets/sky-crash.svg" "$ICON_DIR/sky-crash.svg"
+
 cat > "$APP_DIR/sky-crash.desktop" <<EOF
 [Desktop Entry]
-Name=Sky Crash HUD
-Comment=Local Wayland Desktop Automation (d1-omni + Qwen4)
+Name=Sky Crash
+GenericName=Desktop Automation HUD
+Comment=Floating top-center Wayland automation HUD (d1-omni + Qwen4)
 Exec=$BIN_DIR/sky-crash hud
+Icon=sky-crash
 Terminal=false
 Type=Application
 Categories=Utility;System;
+Keywords=ai;automation;voice;hud;wayland;
+StartupWMClass=sky-crash-hud
 EOF
+
+cat > "$APP_DIR/sky-crash-console.desktop" <<EOF
+[Desktop Entry]
+Name=Sky Crash Console
+GenericName=Desktop Automation Settings & Console
+Comment=Full Sky Crash Carbon Console, Endpoints Editor & Voice Studio
+Exec=$BIN_DIR/sky-crash ui
+Icon=sky-crash
+Terminal=false
+Type=Application
+Categories=Utility;System;Settings;
+Keywords=ai;automation;settings;endpoints;voice;
+StartupWMClass=sky-crash-ui
+EOF
+
+chmod 644 "$APP_DIR/sky-crash.desktop" "$APP_DIR/sky-crash-console.desktop"
+command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$APP_DIR" >/dev/null 2>&1 || true
+command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f "$HOME/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 
 # 6. Hyprland floating top-center hover rules
 echo "[5/5] Writing Hyprland overlay rules -> $HYPR_CONF_DIR/sky-crash.conf..."
