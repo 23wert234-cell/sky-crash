@@ -81,12 +81,61 @@ impl YdotoolDriver {
             .await;
     }
 
+    fn ydotool_socket_exists(&self) -> bool {
+        std::path::Path::new(&self.cfg.resolved_ydotool_socket()).exists()
+    }
+
+    async fn run_wtype(&self, args: &[String]) -> Result<(), ActuationError> {
+        self.killswitch.check()?;
+        let out = tokio::time::timeout(
+            Duration::from_millis(1200),
+            Command::new("wtype").args(args).output(),
+        )
+        .await
+        .map_err(|_| ActuationError::CommandFailed("wtype timed out".to_string()))?
+        .map_err(|e| ActuationError::CommandFailed(format!("wtype spawn failed: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(ActuationError::CommandFailed(format!("wtype failed: {err}")));
+        }
+        Ok(())
+    }
+
+    async fn run_hypr_movecursor(&self, x: i32, y: i32) -> Result<(), ActuationError> {
+        self.killswitch.check()?;
+        let out = tokio::time::timeout(
+            Duration::from_millis(800),
+            Command::new("hyprctl")
+                .args(["dispatch", "movecursor", &x.to_string(), &y.to_string()])
+                .output(),
+        )
+        .await
+        .map_err(|_| ActuationError::CommandFailed("hyprctl movecursor timed out".to_string()))?
+        .map_err(|e| ActuationError::CommandFailed(format!("hyprctl spawn failed: {e}")))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(ActuationError::CommandFailed(format!(
+                "hyprctl movecursor failed: {err}"
+            )));
+        }
+        Ok(())
+    }
+
     pub async fn move_absolute(&self, x: i32, y: i32) -> Result<(), ActuationError> {
         let (cx, cy) = apply_calibration(x, y, &self.cfg);
         let xs = cx.to_string();
         let ys = cy.to_string();
-        self.run_ydotool(&["mousemove", "--absolute", "-x", &xs, "-y", &ys])
-            .await
+        if self.ydotool_socket_exists() {
+            if self
+                .run_ydotool(&["mousemove", "--absolute", "-x", &xs, "-y", &ys])
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        // Hyprland-native fallback (no ydotoold / uinput required!)
+        self.run_hypr_movecursor(cx, cy).await
     }
 
     pub async fn click_xy(
@@ -181,16 +230,70 @@ impl YdotoolDriver {
     }
 
     pub async fn hotkey(&self, keys: &[String]) -> Result<(), ActuationError> {
-        let seq = resolve_hotkey_sequence(keys)
-            .map_err(|e| ActuationError::InvalidArgs(e.to_string()))?;
-        let mut args = vec!["key"];
-        let refs: Vec<&str> = seq.iter().map(|s| s.as_str()).collect();
-        args.extend(refs);
-        let res = self.run_ydotool(&args).await;
-        if res.is_err() {
+        if self.ydotool_socket_exists() {
+            let seq = resolve_hotkey_sequence(keys)
+                .map_err(|e| ActuationError::InvalidArgs(e.to_string()))?;
+            let mut args = vec!["key"];
+            let refs: Vec<&str> = seq.iter().map(|s| s.as_str()).collect();
+            args.extend(refs);
+            let res = self.run_ydotool(&args).await;
+            if res.is_ok() {
+                return Ok(());
+            }
             self.release_all_modifiers().await;
         }
-        res
+        // Hyprland/wlroots native fallback via `wtype`
+        let mut wargs = Vec::new();
+        let mut mods = Vec::new();
+        for k in keys {
+            match k.to_lowercase().as_str() {
+                "ctrl" | "control" => {
+                    mods.push("ctrl");
+                    wargs.push("-M".to_string());
+                    wargs.push("ctrl".to_string());
+                }
+                "shift" => {
+                    mods.push("shift");
+                    wargs.push("-M".to_string());
+                    wargs.push("shift".to_string());
+                }
+                "alt" => {
+                    mods.push("alt");
+                    wargs.push("-M".to_string());
+                    wargs.push("alt".to_string());
+                }
+                "super" | "meta" | "win" => {
+                    mods.push("logo");
+                    wargs.push("-M".to_string());
+                    wargs.push("logo".to_string());
+                }
+                "enter" | "return" => {
+                    wargs.push("-k".to_string());
+                    wargs.push("Return".to_string());
+                }
+                "esc" | "escape" => {
+                    wargs.push("-k".to_string());
+                    wargs.push("Escape".to_string());
+                }
+                "tab" => {
+                    wargs.push("-k".to_string());
+                    wargs.push("Tab".to_string());
+                }
+                "backspace" => {
+                    wargs.push("-k".to_string());
+                    wargs.push("BackSpace".to_string());
+                }
+                other => {
+                    wargs.push("-k".to_string());
+                    wargs.push(other.to_string());
+                }
+            }
+        }
+        for m in mods.into_iter().rev() {
+            wargs.push("-m".to_string());
+            wargs.push(m.to_string());
+        }
+        self.run_wtype(&wargs).await
     }
 
     pub async fn type_text(
@@ -214,8 +317,17 @@ impl YdotoolDriver {
         }
 
         if should_use_direct_ascii_type(text, &self.cfg) {
-            self.run_ydotool(&["type", "--key-delay", "2", "--key-hold", "2", "--", text])
-                .await?;
+            let mut typed = false;
+            if self.ydotool_socket_exists() {
+                typed = self
+                    .run_ydotool(&["type", "--key-delay", "2", "--key-hold", "2", "--", text])
+                    .await
+                    .is_ok();
+            }
+            if !typed {
+                // Hyprland/wlroots native fallback via `wtype`
+                self.run_wtype(&["--".to_string(), text.to_string()]).await?;
+            }
         } else {
             let prev_clip = capture_clipboard_best_effort().await;
             let copy_res = set_clipboard_utf8(text).await;

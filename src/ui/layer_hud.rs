@@ -122,6 +122,7 @@ struct HudUiState {
     pointer_x: f32,
     pointer_y: f32,
     last_click_at: Option<Instant>,
+    last_esc_at: Option<Instant>,
     // Modifiers (compositor + physical fallback)
     shift: bool,
     caps: bool,
@@ -162,6 +163,7 @@ impl HudUiState {
             pointer_x: -1.0,
             pointer_y: -1.0,
             last_click_at: None,
+            last_esc_at: None,
             shift: false,
             caps: false,
             ctrl: false,
@@ -1066,7 +1068,25 @@ fn handle_key(
 
     match keycode {
         1 => {
-            // ESC: deselect -> clear input -> collapse drawer -> yield keyboard focus
+            // Freefall-style double-ESC instant kill switch (within 500 ms)
+            let now = Instant::now();
+            if let Some(prev) = state.last_esc_at {
+                if now.duration_since(prev) <= Duration::from_millis(500) {
+                    state.last_esc_at = None;
+                    state.mode = HudVisualMode::Idle;
+                    state.status = "KILLED · double-Esc".to_string();
+                    state.focused = false;
+                    state.drawer_open = false;
+                    let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_NONE);
+                    let _ = wl.commit_surface();
+                    let _ = cmd_tx.send(HudCommand::StopListening);
+                    let _ = cmd_tx.send(HudCommand::Stop);
+                    state.dirty = true;
+                    return;
+                }
+            }
+            state.last_esc_at = Some(now);
+            // Single ESC: deselect -> clear input -> collapse drawer -> yield focus & auto-hide
             if state.selected_all {
                 state.selected_all = false;
             } else if !state.input.is_empty() {
@@ -1075,6 +1095,7 @@ fn handle_key(
                 state.drawer_open = false;
             } else {
                 state.focused = false;
+                state.pointer_inside = false;
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_NONE);
                 let _ = wl.commit_surface();
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_ON_DEMAND);
