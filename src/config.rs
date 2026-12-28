@@ -184,7 +184,7 @@ impl Default for OrchestratorConfig {
             action_loop_window: 4,
             invalid_tool_threshold: 2,
             default_max_s1_steps_per_subgoal: 8,
-            max_consecutive_s2_escalations: 3,
+            max_consecutive_s2_escalations: 6,
             action_log_limit: 15,
         }
     }

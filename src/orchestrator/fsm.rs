@@ -446,12 +446,16 @@ impl Orchestrator {
             let mut escalate_reason: Option<String> = None;
             let mut attach_vision = opts.force_vision;
 
-            // Pre-step deterministic escalation checks
+            // Pre-step deterministic escalation checks:
+            // On empty AT-SPI2 trees (e.g. Helium/Electron/Discord), attach a screenshot and let
+            // fast Tier 0 `d1-omni` inspect it FIRST instead of blindly burning 10-20s in Tier 2!
             if !snap.a11y_available
                 || snap.elements.len() < self.cfg.perception.min_elements_before_vision
             {
-                escalate_reason = Some("EMPTY_A11Y_TREE".to_string());
                 attach_vision = true;
+                if pending_vision.is_none() {
+                    pending_vision = self.desktop.capture_vision(&snap).await.ok();
+                }
             } else if unchanged_streak >= self.cfg.orchestrator.stuck_hash_threshold {
                 escalate_reason = Some("STUCK_STATE_HASH".to_string());
                 attach_vision = true;
@@ -666,7 +670,7 @@ impl Orchestrator {
                         qwen4_smart_steps,
                     });
                 }
-                let hard_recovery = consecutive_s2 >= 2;
+                let hard_recovery = consecutive_s2 >= 3;
                 if attach_vision || hard_recovery {
                     pending_vision = self.desktop.capture_vision(&snap).await.ok();
                 }

@@ -1337,11 +1337,87 @@ async fn speak_reply_if_enabled(state: &UiState, cfg: &SkyCrashConfig, voice_ena
         .send(json!({"type": "speaking_done"}).to_string());
 }
 
+/// Instant fast-path for explicit URL / website navigation commands like
+/// `"go to chatgpt.com"`, `"open youtube.com"`, or `"navigate to https://github.com/..."`.
+fn try_extract_open_url(goal: &str) -> Option<(String, String)> {
+    let lower = goal.trim().to_lowercase();
+    let prefixes = [
+        "go to ",
+        "open ",
+        "navigate to ",
+        "visit ",
+        "take me to ",
+        "launch ",
+    ];
+    let rest = prefixes.iter().find_map(|p| lower.strip_prefix(p))?.trim();
+    // Grab the first token that looks like a domain or http(s) URL
+    let token = rest
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | '?' | '!' | ')'))
+        .to_string();
+    if token.is_empty() || token.contains(' ') {
+        return None;
+    }
+    let is_http = token.starts_with("http://") || token.starts_with("https://");
+    let has_tld = [
+        ".com", ".org", ".net", ".io", ".ai", ".dev", ".app", ".gg", ".tv", ".edu", ".gov", ".co",
+        ".me",
+    ]
+    .iter()
+    .any(|tld| {
+        token.ends_with(tld) || token.contains(&format!("{tld}/")) || token.contains(&format!("{tld}?"))
+    });
+    if !is_http && !has_tld {
+        return None;
+    }
+    let full_url = if is_http {
+        token.clone()
+    } else {
+        format!("https://{token}")
+    };
+    let display = full_url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/')
+        .to_string();
+    Some((full_url, display))
+}
+
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
     let cfg = state.cfg.read().await.clone();
     push_log(&state, "INFO", "RUN", format!("Input: \"{}\"", req.goal)).await;
+
+    // 0. Ultra-fast direct URL reflex (< 50 ms, zero LLM wait, zero EMPTY_A11Y_TREE error!)
+    if let Some((url, display)) = try_extract_open_url(&req.goal) {
+        let spawn_ok = Command::new("xdg-open")
+            .arg(&url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if spawn_ok {
+            let reply = format!("Opening {display}.");
+            push_log(&state, "INFO", "FAST", format!("Opened URL directly: {url}")).await;
+            let _ = state.events_tx.send(
+                json!({
+                    "type": "run_finished",
+                    "status": "Done",
+                    "summary": reply,
+                    "steps": 1,
+                    "d1_steps": 1,
+                    "qwen4_fast_steps": 0,
+                    "qwen4_smart_steps": 0
+                })
+                .to_string(),
+            );
+            speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
+            return;
+        }
+    }
 
     let d1 = match D1OmniClient::new(cfg.models.d1_omni.clone()) {
         Ok(c) => c,
@@ -1579,6 +1655,22 @@ async fn send_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_url_reflex_extracts_domains() {
+        assert_eq!(
+            try_extract_open_url("go to chatgpt.com"),
+            Some(("https://chatgpt.com".to_string(), "chatgpt.com".to_string()))
+        );
+        assert_eq!(
+            try_extract_open_url("Open https://github.com/23wert234-cell/sky-crash"),
+            Some((
+                "https://github.com/23wert234-cell/sky-crash".to_string(),
+                "github.com/23wert234-cell/sky-crash".to_string()
+            ))
+        );
+        assert_eq!(try_extract_open_url("hello there"), None);
+    }
 
     #[test]
     fn embedded_studio_html_has_all_tabs() {
