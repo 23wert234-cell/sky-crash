@@ -343,6 +343,9 @@ async fn enforce_hyprland_hud_by_address(height: i32) -> bool {
         .stderr(Stdio::null())
         .status()
         .await;
+    eprintln!(
+        "[sky-crash] locked Hyprland HUD {sel} -> float+pin {HUD_WIDTH}x{height} @ ({target_x},{target_y})"
+    );
     true
 }
 
@@ -401,6 +404,9 @@ async fn resolve_browser_command(
 
     // 1. Native Chromium-family browsers (frameless --app window)
     let chromium_bins = [
+        "helium",
+        "helium-browser",
+        "helium-bin",
         "chromium",
         "chromium-browser",
         "google-chrome-stable",
@@ -412,12 +418,23 @@ async fn resolve_browser_command(
         "microsoft-edge-stable",
         "microsoft-edge",
         "thorium-browser",
-        "helium-browser",
         "ungoogled-chromium",
     ];
     for bin in chromium_bins {
         if find_in_path(bin).is_some() {
             return (bin.to_string(), chromium_args);
+        }
+    }
+
+    // Also check common non-PATH locations for Helium
+    for extra in [
+        "/opt/helium/helium",
+        "/usr/local/bin/helium",
+        "~/.local/bin/helium",
+    ] {
+        let p = expand_tilde(extra);
+        if p.is_file() {
+            return (p.to_string_lossy().to_string(), chromium_args);
         }
     }
 
@@ -457,38 +474,11 @@ async fn resolve_browser_command(
 }
 
 /// Launch a frameless native-feeling desktop app window pointing at `url`.
-/// On Hyprland HUD mode, spawns via `hyprctl dispatch exec "[float; pin; size W H; move X Y] ..."`
-/// so Hyprland binds floating + pinned + top-center directly to the spawned window at creation time!
+/// Spawns directly so compositor rule syntax changes never swallow the launch;
+/// `configure_hud_overlay` then locks float + pin + size + top-center by exact window address.
 pub async fn launch_app_window(url: &str, width: i32, height: i32, hud_class: bool) {
     let (prog, args) = resolve_browser_command(url, width, height, hud_class).await;
-
-    if hud_class && is_hyprland_session() {
-        let (tx, ty) = hyprland_target_pos(None).await;
-        let escaped_cmd = std::iter::once(prog.as_str())
-            .chain(args.iter().map(|s| s.as_str()))
-            .map(|a| {
-                if a.contains(' ') || a.contains('\'') || a.contains('"') {
-                    format!("'{}'", a.replace('\'', "'\\''"))
-                } else {
-                    a.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-        let rule_exec = format!("[float; pin; size {width} {height}; move {tx} {ty}] {escaped_cmd}");
-        if Command::new("hyprctl")
-            .args(["dispatch", "exec", &rule_exec])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .map(|s| s.success())
-            .unwrap_or(false)
-        {
-            return;
-        }
-    }
+    eprintln!("[sky-crash] launching window via: {} {}", prog, args.join(" "));
 
     let _ = Command::new(&prog)
         .args(&args)
