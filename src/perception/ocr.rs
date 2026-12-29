@@ -6,10 +6,33 @@
 
 use crate::types::UIElement;
 use anyhow::{bail, Context, Result};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::process::Stdio;
+use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+static LAST_OCR_CACHE: Mutex<Option<(u64, Vec<UIElement>)>> = Mutex::new(None);
+
+fn hash_ocr_request(
+    img_bytes: &[u8],
+    scale_x: f64,
+    scale_y: f64,
+    offset_x: i32,
+    offset_y: i32,
+    max_elements: usize,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    img_bytes.hash(&mut h);
+    scale_x.to_bits().hash(&mut h);
+    scale_y.to_bits().hash(&mut h);
+    offset_x.hash(&mut h);
+    offset_y.hash(&mut h);
+    max_elements.hash(&mut h);
+    h.finish()
+}
 
 #[derive(Debug, Clone)]
 struct OcrWord {
@@ -150,7 +173,10 @@ pub fn parse_tesseract_tsv(
     elements
 }
 
-/// Run `tesseract` on PNG bytes in sparse-text mode (`--psm 11`) and return clickable `UIElement`s.
+/// Run `tesseract` on image bytes in sparse-text mode (`--psm 11`) and return clickable `UIElement`s.
+///
+/// Uses an in-memory last-frame cache so unchanged screenshots return in ~0 ms without
+/// re-spawning `tesseract`, and sets `OMP_THREAD_LIMIT=1` to avoid OpenMP thread contention.
 pub async fn extract_ocr_elements_from_png(
     png_bytes: &[u8],
     scale_x: f64,
@@ -160,8 +186,22 @@ pub async fn extract_ocr_elements_from_png(
     start_id: u32,
     max_elements: usize,
 ) -> Result<Vec<UIElement>> {
+    let cache_key = hash_ocr_request(png_bytes, scale_x, scale_y, offset_x, offset_y, max_elements);
+    if let Ok(guard) = LAST_OCR_CACHE.lock() {
+        if let Some((k, cached)) = guard.as_ref() {
+            if *k == cache_key {
+                let mut reindexed = cached.clone();
+                for (i, el) in reindexed.iter_mut().enumerate() {
+                    el.id = start_id + (i as u32);
+                }
+                return Ok(reindexed);
+            }
+        }
+    }
+
     let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", "11", "tsv"])
+        .env("OMP_THREAD_LIMIT", "1")
+        .args(["stdin", "stdout", "--oem", "1", "--psm", "11", "-l", "eng", "tsv"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -185,7 +225,7 @@ pub async fn extract_ocr_elements_from_png(
     }
 
     let tsv = String::from_utf8_lossy(&output.stdout);
-    Ok(parse_tesseract_tsv(
+    let elements = parse_tesseract_tsv(
         &tsv,
         scale_x,
         scale_y,
@@ -193,7 +233,11 @@ pub async fn extract_ocr_elements_from_png(
         offset_y,
         start_id,
         max_elements,
-    ))
+    );
+    if let Ok(mut guard) = LAST_OCR_CACHE.lock() {
+        *guard = Some((cache_key, elements.clone()));
+    }
+    Ok(elements)
 }
 
 #[cfg(test)]
