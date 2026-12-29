@@ -476,6 +476,8 @@ pub fn looks_like_chat_heuristically(text: &str) -> Option<bool> {
         "thank you", "thanks", "who are you", "what are you", "what can you do",
         "are you there", "are you working", "what is on my screen", "whats on my screen",
         "what s on my screen", "what do you see", "describe my screen", "describe the screen",
+        "what", "huh", "why", "wait what", "sorry", "excuse me", "repeat",
+        "say that again", "what did you say", "what happened", "explain", "pardon",
     ];
     if greetings.iter().any(|g| norm == *g || norm.starts_with(&format!("{g} "))) {
         return Some(true);
