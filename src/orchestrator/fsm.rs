@@ -5,12 +5,13 @@ use crate::actuation::ydotool::{ActuationError, YdotoolDriver};
 use crate::compositor::CompositorAdapter;
 use crate::config::SkyCrashConfig;
 use crate::models::d1_client::D1OmniClient;
+use crate::models::dexter_client::{DexterClient, DexterDecision};
 use crate::models::prompts::{QWEN4_FAST_SYSTEM_PROMPT, QWEN4_SMART_SYSTEM_PROMPT};
 use crate::models::qwen4_client::Qwen4Client;
 use crate::orchestrator::history::PromptHistoryBuilder;
 use crate::orchestrator::router::{
-    canonical_action_key, detect_action_loop, interpret_d1_decision, select_top_candidates,
-    should_plan_upfront, D1RouteDecision,
+    canonical_action_key, detect_action_loop, interpret_d1_decision, is_browser,
+    select_top_candidates, should_plan_upfront, D1RouteDecision,
 };
 use crate::perception::atspi::AtsPiExtractor;
 use crate::perception::vision::{backproject_normalized_xy, capture_window_vision};
@@ -335,6 +336,7 @@ pub struct Orchestrator {
     d1: Arc<dyn D1Backend>,
     qwen4: Arc<dyn Qwen4Backend>,
     fast_model: Option<Arc<Qwen4Client>>,
+    dexter: Option<Arc<DexterClient>>,
     confirm_gate: ConfirmationGate,
     killswitch: Arc<KillSwitch>,
     logger: Option<TraceLogger>,
@@ -358,12 +360,20 @@ impl Orchestrator {
         } else {
             None
         };
+        let dexter = if cfg.models.dexter.enabled {
+            DexterClient::new(cfg.models.dexter.clone())
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
         Self {
             cfg,
             desktop,
             d1,
             qwen4,
             fast_model,
+            dexter,
             confirm_gate,
             killswitch,
             logger,
@@ -470,7 +480,9 @@ impl Orchestrator {
                     pending_vision = self.desktop.capture_vision(&snap).await.ok();
                     step_vision_ms = vt.elapsed().as_millis() as u64;
                 }
-                if snap.elements.len() < self.cfg.perception.min_elements_before_vision {
+                if self.dexter.is_none()
+                    && snap.elements.len() < self.cfg.perception.min_elements_before_vision
+                {
                     if let Some(ref vf) = pending_vision {
                         use base64::Engine as _;
                         if let Ok(img_bytes) =
@@ -543,8 +555,62 @@ impl Orchestrator {
 
             let mut chosen_action: Option<(TierName, ToolCall, f64, LLMUsage)> = None;
 
-            // TIER 0: d1-omni-600M single-forward-pass reflex
+            // FAST MOTOR: Dexter-1-0.8B direct pixel action (skips OCR and Qwen4 vision!)
             if escalate_reason.is_none() {
+                if let (Some(ref dx), Some(ref vf)) = (&self.dexter, &pending_vision) {
+                    let active_sg = current_active_subgoal(&subgoals);
+                    let instr = active_sg
+                        .map(|s| s.description.as_str())
+                        .unwrap_or(goal);
+                    match dx.predict_action(instr, vf).await {
+                        Ok((DexterDecision::Done { .. }, ms))
+                            if done_recheck_allows(goal, "Done via Dexter") =>
+                        {
+                            return Ok(RunResult {
+                                status: RunStatus::Done,
+                                summary: format!("Done (Dexter {ms}ms)"),
+                                steps: step,
+                                d1_steps: d1_steps + 1,
+                                qwen4_fast_steps,
+                                qwen4_smart_steps,
+                            });
+                        }
+                        Ok((dec, ms)) => {
+                            if let Some(tc) = dx.to_tool_call(&dec, vf) {
+                                d1_steps += 1;
+                                chosen_action = Some((
+                                    TierName::D1Omni,
+                                    tc,
+                                    0.0,
+                                    LLMUsage {
+                                        prompt_tokens: 0,
+                                        cached_tokens: 0,
+                                        completion_tokens: 0,
+                                        latency_ms: ms,
+                                    },
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            if let Some(ref tx) = self.event_tx {
+                                let _ = tx.send(
+                                    json!({
+                                        "type": "log",
+                                        "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                        "level": "WARN",
+                                        "source": "DEXTER",
+                                        "message": format!("Dexter step failed, falling back: {e}")
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // TIER 0: d1-omni-600M single-forward-pass reflex
+            if chosen_action.is_none() && escalate_reason.is_none() {
                 let active_sg = current_active_subgoal(&subgoals);
                 let query = format!(
                     "{} {} {}",
@@ -682,12 +748,26 @@ impl Orchestrator {
                                 &snap.ui_dsl,
                                 None,
                             );
-                            // TIER 1: Optional tiny fast model first (e.g. Qwen3-1.7B / Qwen2.5-3B),
+                            // TIER 1: Optional tiny fast model first (e.g. LFM 1.7B / Qwen3-1.7B),
                             // falling back cleanly to Qwen4 fast_tool_call if disabled or unavailable.
                             let t1_res = if let Some(ref fm) = self.fast_model {
                                 match fm.fast_tool_call(&msgs).await {
                                     Ok(ok) => Ok(ok),
-                                    Err(_) => self.qwen4.fast_tool_call(&msgs).await,
+                                    Err(e) => {
+                                        if let Some(ref tx) = self.event_tx {
+                                            let _ = tx.send(
+                                                json!({
+                                                    "type": "log",
+                                                    "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                                    "level": "WARN",
+                                                    "source": "LFM",
+                                                    "message": format!("Fast model failed, falling back to Qwen4: {e}")
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
+                                        self.qwen4.fast_tool_call(&msgs).await
+                                    }
                                 }
                             } else {
                                 self.qwen4.fast_tool_call(&msgs).await
@@ -886,6 +966,30 @@ impl Orchestrator {
                 self.cfg.models.d1_omni.destructive_threshold,
                 opts.allow_destructive,
             );
+            // Deterministic guard: never reopen a browser window when a browser is already active.
+            if action.tool == "launch_app" {
+                let cmd = action
+                    .args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if is_browser(cmd) && is_browser(&snap.window.app_class) {
+                    append_hint(
+                        &mut hints,
+                        "Browser is already active — do NOT call launch_app; interact directly with the current screen.",
+                    );
+                    action_log.push(ActionLogEntry {
+                        step,
+                        tier,
+                        action_summary: format!("{}({})", action.tool, action.args),
+                        result: "SKIPPED_BROWSER_ALREADY_OPEN".to_string(),
+                        diff_summary: "ui=UNCHANGED".to_string(),
+                    });
+                    unchanged_streak += 1;
+                    continue;
+                }
+            }
+
             let act_summary = format!("{}({})", action.tool, action.args);
             if risk == RiskLevel::Blocked {
                 action_log.push(ActionLogEntry {
