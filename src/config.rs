@@ -116,7 +116,7 @@ impl Default for FastModelConfig {
             enabled: false,
             base_url: "http://192.168.4.157:8081/v1".to_string(),
             api_key: "local-fast".to_string(),
-            model: "lfm-1.7b".to_string(),
+            model: "lfm3-omni-2b".to_string(),
             temperature: 0.0,
             max_tokens: 160,
             timeout_s: 8.0,
@@ -141,7 +141,7 @@ impl FastModelConfig {
             smart_max_tokens: self.max_tokens.max(128),
             hard_recovery_max_tokens: self.max_tokens.max(256),
             timeout_s: self.timeout_s,
-            supports_vision: false,
+            supports_vision: true,
         }
     }
 }

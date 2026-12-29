@@ -269,7 +269,7 @@
     <div class="pill" id="p-asr"><span class="lhs"><span class="dot"></span>Cohere ASR</span><span class="mono" id="m-asr">--</span></div>
     <div class="pill" id="p-tts"><span class="lhs"><span class="dot"></span>Pokka TTS</span><span class="mono" id="m-tts">--</span></div>
     <div class="pill" id="p-ydo"><span class="lhs"><span class="dot"></span>ydotoold</span><span class="mono" id="m-ydo">--</span></div>
-    <div class="pill" id="p-fast"><span class="lhs"><span class="dot"></span>LFM Fast</span><span class="mono" id="m-fast">--</span></div>
+    <div class="pill" id="p-fast"><span class="lhs"><span class="dot"></span>LFM3 Omni</span><span class="mono" id="m-fast">--</span></div>
     <div class="pill" id="p-dex"><span class="lhs"><span class="dot"></span>Dexter</span><span class="mono" id="m-dex">--</span></div>
     <div class="pill" id="p-cdp"><span class="lhs"><span class="dot"></span>CDP</span><span class="mono" id="m-cdp">--</span></div>
   </div>
@@ -440,12 +440,12 @@
 
           <div class="card" style="background:#0a0a0c;">
             <div class="card-title">
-              <span>Lane 1 — Fast Model (LFM 1.7B)</span>
+              <span>Lane 1 — Fast Model (LFM3-Omni-2B)</span>
               <label class="toggle-pill" style="margin:0;"><input id="c_fm_en" type="checkbox" /><span>Enabled</span></label>
             </div>
             <div class="field"><label>Base URL</label><input id="c_fm_url" type="text" placeholder="http://192.168.4.157:8081/v1" /></div>
             <div class="grid-2">
-              <div class="field"><label>Model ID</label><input id="c_fm_model" type="text" placeholder="lfm-1.7b" /></div>
+              <div class="field"><label>Model ID</label><input id="c_fm_model" type="text" placeholder="lfm3-omni-2b" /></div>
               <div class="field"><label>API Key</label><input id="c_fm_key" type="password" /></div>
             </div>
           </div>
@@ -593,10 +593,10 @@ async function loadConfig() {
   document.getElementById('c_q4_key').value = loadedConfig.models.qwen4.api_key;
   document.getElementById('c_q4_fast').value = loadedConfig.models.qwen4.fast_reasoning_effort;
   document.getElementById('c_q4_smart').value = loadedConfig.models.qwen4.smart_reasoning_effort;
-  const fm = loadedConfig.models.fast_model || { enabled: false, base_url: 'http://192.168.4.157:8081/v1', model: 'lfm-1.7b', api_key: 'local-fast' };
+  const fm = loadedConfig.models.fast_model || { enabled: false, base_url: 'http://192.168.4.157:8081/v1', model: 'lfm3-omni-2b', api_key: 'local-fast' };
   document.getElementById('c_fm_en').checked = !!fm.enabled;
   document.getElementById('c_fm_url').value = fm.base_url || 'http://192.168.4.157:8081/v1';
-  document.getElementById('c_fm_model').value = fm.model || 'lfm-1.7b';
+  document.getElementById('c_fm_model').value = fm.model || 'lfm3-omni-2b';
   document.getElementById('c_fm_key').value = fm.api_key || 'local-fast';
   const dx = loadedConfig.models.dexter || { enabled: false, base_url: 'http://192.168.4.157:8767', model: 'dexter-1', min_confidence: 0.45 };
   document.getElementById('c_dx_en').checked = !!dx.enabled;

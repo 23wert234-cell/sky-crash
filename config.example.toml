@@ -32,10 +32,10 @@ timeout_s = 25.0
 supports_vision = true
 
 [models.fast_model]
-enabled = false                          # Set true to route fast chat & Tier 1 tool calls to LFM 1.7B
+enabled = false                          # Set true to route fast chat/vision & Tier 1 tool calls to LFM3-Omni-2B
 base_url = "http://192.168.4.157:8081/v1"
 api_key = "local-fast"
-model = "lfm-1.7b"
+model = "lfm3-omni-2b"
 temperature = 0.0
 max_tokens = 160
 timeout_s = 8.0

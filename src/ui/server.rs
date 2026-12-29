@@ -2178,13 +2178,24 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         if !(asks_about_screen(&effective_goal) || req.vision) {
             speak_cue_async(&state, &cfg, req.voice, "Let me check.");
         }
-        let chat_res = if cfg.models.fast_model.enabled && screenshot_uri.is_none() {
+        let chat_res = if cfg.models.fast_model.enabled {
             match Qwen4Client::new(cfg.models.fast_model.as_qwen_compat_config()) {
-                Ok(fm) => match fm.chat_reply(&effective_goal, screen_ctx.as_deref(), None).await {
+                Ok(fm) => match fm
+                    .chat_reply(&effective_goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
+                    .await
+                {
                     Ok(ok) => Ok(ok),
-                    Err(_) => qwen4.chat_reply(&effective_goal, screen_ctx.as_deref(), None).await,
+                    Err(_) => {
+                        qwen4
+                            .chat_reply(&effective_goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
+                            .await
+                    }
                 },
-                Err(_) => qwen4.chat_reply(&effective_goal, screen_ctx.as_deref(), None).await,
+                Err(_) => {
+                    qwen4
+                        .chat_reply(&effective_goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
+                        .await
+                }
             }
         } else {
             qwen4

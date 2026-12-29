@@ -253,8 +253,8 @@
       <div class="field"><label>d1-omni System 1 URL</label><input id="e_d1" /></div>
       <div class="field"><label>Qwen4 System 2 URL</label><input id="e_q4" /></div>
       <div class="field"><label>Qwen4 Model ID</label><input id="e_q4_m" /></div>
-      <div class="field"><label>Fast Model (LFM 1.7B) URL</label><input id="e_fm" placeholder="http://192.168.4.157:8081/v1" /></div>
-      <div class="field"><label>Fast Model ID</label><input id="e_fm_m" placeholder="lfm-1.7b" /></div>
+      <div class="field"><label>Fast Model (LFM3-Omni-2B) URL</label><input id="e_fm" placeholder="http://192.168.4.157:8081/v1" /></div>
+      <div class="field"><label>Fast Model ID</label><input id="e_fm_m" placeholder="lfm3-omni-2b" /></div>
       <div class="field"><label>Dexter-1 URL</label><input id="e_dx" placeholder="http://192.168.4.157:8767" /></div>
       <div class="field"><label>Cohere ASR URL</label><input id="e_asr" /></div>
       <div class="field"><label>Pokka TTS URL</label><input id="e_tts" /></div>
@@ -388,7 +388,7 @@ async function loadQuickConfig() {
   document.getElementById('e_q4_m').value = loadedCfg.models.qwen4.model;
   const fm = loadedCfg.models.fast_model || {};
   document.getElementById('e_fm').value = fm.base_url || 'http://192.168.4.157:8081/v1';
-  document.getElementById('e_fm_m').value = fm.model || 'lfm-1.7b';
+  document.getElementById('e_fm_m').value = fm.model || 'lfm3-omni-2b';
   const dx = loadedCfg.models.dexter || {};
   document.getElementById('e_dx').value = dx.base_url || 'http://192.168.4.157:8767';
   document.getElementById('e_asr').value = loadedCfg.audio.asr.base_url;
@@ -421,7 +421,7 @@ async function pingHealth() {
   const rows = [
     ['d1-omni (:8030)', !!d.d1_omni, d.d1_omni ? `${d.d1_ms}ms` : 'OFFLINE'],
     ['Qwen4   (:8080)', !!d.qwen4, d.qwen4 ? `${d.qwen4_ms}ms` : 'OFFLINE'],
-    ['LFM Fast (:8081)', !!d.fast_model, d.fast_model_enabled ? (d.fast_model ? 'READY' : 'OFFLINE') : 'DISABLED'],
+    ['LFM3 Omni (:8081)', !!d.fast_model, d.fast_model_enabled ? (d.fast_model ? 'READY' : 'OFFLINE') : 'DISABLED'],
     ['Dexter  (:8767)', !!d.dexter, d.dexter_enabled ? (d.dexter ? 'READY' : 'OFFLINE') : 'DISABLED'],
     ['Browser CDP', !!d.cdp, d.cdp ? 'READY' : 'OFF'],
     ['ASR     (:8010)', !!d.asr, d.asr ? `${d.asr_ms}ms` : 'OFFLINE'],
