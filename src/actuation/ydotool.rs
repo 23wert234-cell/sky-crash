@@ -142,25 +142,42 @@ impl YdotoolDriver {
 
     pub async fn move_absolute(&self, x: i32, y: i32) -> Result<(), ActuationError> {
         let (cx, cy) = apply_calibration(x, y, &self.cfg);
-        let xs = cx.to_string();
-        let ys = cy.to_string();
-        if self.ydotool_socket_exists() {
-            if self
-                .run_ydotool(&["mousemove", "--absolute", "-x", &xs, "-y", &ys])
-                .await
-                .is_ok()
-            {
+        let cx = cx.max(0);
+        let cy = cy.max(0);
+
+        // On Hyprland, native `hyprctl dispatch movecursor` uses exact logical desktop pixels
+        // with zero uinput/tablet scaling quirks — always prefer it!
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            if self.run_hypr_movecursor(cx, cy).await.is_ok() {
                 return Ok(());
             }
         }
-        // Hyprland-native fallback (no ydotoold / uinput required!)
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            return self.run_hypr_movecursor(cx, cy).await;
+
+        if !self.ydotool_socket_exists() {
+            return Err(ActuationError::CommandFailed(format!(
+                "ydotoold socket not found at {} (on KDE/non-Hyprland, run: sudo systemctl enable --now ydotool.service)",
+                self.cfg.resolved_ydotool_socket().display()
+            )));
         }
-        Err(ActuationError::CommandFailed(format!(
-            "ydotoold socket not found at {} (on KDE/non-Hyprland, run: sudo systemctl enable --now ydotool.service)",
-            self.cfg.resolved_ydotool_socket().display()
-        )))
+
+        let xs = cx.to_string();
+        let ys = cy.to_string();
+        // On KDE Plasma 6 Wayland, `ydotool mousemove --absolute` is famously broken
+        // (KWin maps virtual tablet coords into the top-left corner).
+        // Resetting with relative EV_REL to origin and moving relatively works reliably on KWin.
+        let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("kde");
+        if is_kde {
+            self.run_ydotool(&["mousemove", "--", "-9999", "-9999"])
+                .await?;
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            return self.run_ydotool(&["mousemove", "--", &xs, &ys]).await;
+        }
+
+        self.run_ydotool(&["mousemove", "--absolute", "-x", &xs, "-y", &ys])
+            .await
     }
 
     pub async fn click_xy(
@@ -171,9 +188,10 @@ impl YdotoolDriver {
         clicks: u8,
         bounds: Option<(i32, i32, i32, i32)>,
     ) -> Result<(), ActuationError> {
+        let (cx, cy) = apply_calibration(x, y, &self.cfg);
         if let Some((min_x, min_y, max_x, max_y)) = bounds {
-            if x < min_x || x > max_x || y < min_y || y > max_y {
-                return Err(ActuationError::OutOfBounds(x, y));
+            if cx < min_x || cx > max_x || cy < min_y || cy > max_y {
+                return Err(ActuationError::OutOfBounds(cx, cy));
             }
         }
         let _busy = MouseBusyGuard::acquire(&self.killswitch);

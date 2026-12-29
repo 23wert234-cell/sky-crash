@@ -133,8 +133,10 @@ impl DexterClient {
             if let Some(arr) = last.as_array() {
                 if arr.len() >= 2 {
                     if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                        let nx = if x > 1.0 { x / 1000.0 } else { x };
+                        let ny = if y > 1.0 { y / 1000.0 } else { y };
                         if let Ok(mut g) = self.last_xy.lock() {
-                            *g = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                            *g = (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0));
                         }
                     }
                 }

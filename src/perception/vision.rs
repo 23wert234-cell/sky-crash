@@ -107,12 +107,14 @@ fn blend_pixel(img: &mut RgbImage, x: u32, y: u32, color: Rgb<u8>, alpha: f32) {
     img.put_pixel(x, y, Rgb([r, g, b]));
 }
 
-/// Back-project Qwen4 normalized `[0..1000]` screenshot coordinates to global logical desktop coordinates.
+/// Back-project Qwen4/Dexter normalized `[0..1000]` screenshot coordinates to global logical desktop coordinates.
 pub fn backproject_normalized_xy(nx: i32, ny: i32, frame: &VisionFrame) -> (i32, i32) {
     let cx = nx.clamp(0, 1000) as f64 / 1000.0;
     let cy = ny.clamp(0, 1000) as f64 / 1000.0;
-    let sx = frame.origin_x + (cx * frame.logical_width as f64).round() as i32;
-    let sy = frame.origin_y + (cy * frame.logical_height as f64).round() as i32;
+    let max_x = (frame.logical_width - 1).max(0);
+    let max_y = (frame.logical_height - 1).max(0);
+    let sx = frame.origin_x + ((cx * frame.logical_width as f64).round() as i32).clamp(0, max_x);
+    let sy = frame.origin_y + ((cy * frame.logical_height as f64).round() as i32).clamp(0, max_y);
     (sx, sy)
 }
 
@@ -135,6 +137,10 @@ pub async fn capture_window_vision(
             if out.status.success() && !out.stdout.is_empty() {
                 out.stdout
             } else {
+                effective_win.x = win.monitor_x;
+                effective_win.y = win.monitor_y;
+                effective_win.width = win.monitor_width.max(1);
+                effective_win.height = win.monitor_height.max(1);
                 let fallback = Command::new("grim")
                     .args(["-t", "jpeg", "-q", "72", "-o", &win.monitor_name, "-"])
                     .output()
