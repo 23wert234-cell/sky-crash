@@ -334,6 +334,7 @@ pub struct Orchestrator {
     desktop: Arc<dyn DesktopBackend>,
     d1: Arc<dyn D1Backend>,
     qwen4: Arc<dyn Qwen4Backend>,
+    fast_model: Option<Arc<Qwen4Client>>,
     confirm_gate: ConfirmationGate,
     killswitch: Arc<KillSwitch>,
     logger: Option<TraceLogger>,
@@ -350,11 +351,19 @@ impl Orchestrator {
         killswitch: Arc<KillSwitch>,
         logger: Option<TraceLogger>,
     ) -> Self {
+        let fast_model = if cfg.models.fast_model.enabled {
+            Qwen4Client::new(cfg.models.fast_model.as_qwen_compat_config())
+                .ok()
+                .map(Arc::new)
+        } else {
+            None
+        };
         Self {
             cfg,
             desktop,
             d1,
             qwen4,
+            fast_model,
             confirm_gate,
             killswitch,
             logger,
@@ -673,7 +682,17 @@ impl Orchestrator {
                                 &snap.ui_dsl,
                                 None,
                             );
-                            match self.qwen4.fast_tool_call(&msgs).await {
+                            // TIER 1: Optional tiny fast model first (e.g. Qwen3-1.7B / Qwen2.5-3B),
+                            // falling back cleanly to Qwen4 fast_tool_call if disabled or unavailable.
+                            let t1_res = if let Some(ref fm) = self.fast_model {
+                                match fm.fast_tool_call(&msgs).await {
+                                    Ok(ok) => Ok(ok),
+                                    Err(_) => self.qwen4.fast_tool_call(&msgs).await,
+                                }
+                            } else {
+                                self.qwen4.fast_tool_call(&msgs).await
+                            };
+                            match t1_res {
                                 Ok((tc, usage)) => {
                                     qwen4_fast_steps += 1;
                                     match tc.tool.as_str() {

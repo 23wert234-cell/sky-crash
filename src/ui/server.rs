@@ -1094,9 +1094,26 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
                 ydo_sock = cfg.actuation.resolved_ydotool_socket();
             }
             let ydo_ok = ydo_sock.exists();
+            let cdp_ok = match crate::actuation::browser_cdp::BrowserCdpClient::new(
+                &cfg.actuation.browser_cdp_url,
+            ) {
+                Ok(c) => c.is_available().await,
+                Err(_) => false,
+            };
+            let fast_model_ok = if cfg.models.fast_model.enabled {
+                match Qwen4Client::new(cfg.models.fast_model.as_qwen_compat_config()) {
+                    Ok(fm) => fm.health().await,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
             let resp = json!({
                 "d1_omni": d1_r.0, "d1_ms": d1_r.1,
                 "qwen4": q_r.0, "qwen4_ms": q_r.1,
+                "fast_model": fast_model_ok,
+                "fast_model_enabled": cfg.models.fast_model.enabled,
+                "cdp": cdp_ok,
                 "asr": asr_r.0, "asr_ms": asr_r.1,
                 "tts": tts_r.0, "tts_ms": tts_r.1,
                 "ydotoold": ydo_ok,
@@ -1865,6 +1882,26 @@ async fn ensure_ydotoold_running(state: &UiState, sock: &std::path::Path) {
     }
 }
 
+async fn open_url_fastest(cfg: &SkyCrashConfig, url: &str) -> (&'static str, bool) {
+    if !cfg.actuation.browser_cdp_url.trim().is_empty() {
+        if let Ok(cdp) =
+            crate::actuation::browser_cdp::BrowserCdpClient::new(&cfg.actuation.browser_cdp_url)
+        {
+            if cdp.open_url_fast(url).await.is_ok() {
+                return ("cdp", true);
+            }
+        }
+    }
+    let ok = Command::new("xdg-open")
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok();
+    ("xdg-open", ok)
+}
+
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
@@ -1901,28 +1938,25 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         }
         if !compound_opened {
             if let Some((url, display)) = try_extract_open_url(&head) {
-                let spawn_ok = Command::new("xdg-open")
-                    .arg(&url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .is_ok();
+                let (via, spawn_ok) = open_url_fastest(&cfg, &url).await;
                 if spawn_ok {
                     push_log(
                         &state,
                         "INFO",
                         "FAST",
-                        format!("Opened {display} ({url}) first; remaining task: \"{tail}\""),
+                        format!("Opened {display} ({url}) via {via}; remaining task: \"{tail}\""),
                     )
                     .await;
                     speak_cue_async(&state, &cfg, req.voice, "Opening it, then working on it.");
+                    let settle_ms = if via == "cdp" { 700 } else { 1500 };
                     tokio::select! {
                         biased;
                         _ = ks.notified() => return,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(settle_ms)) => {}
                     }
-                    effective_goal = tail;
+                    effective_goal = format!(
+                        "(Already opened {display} — do NOT reopen a browser or call launch_app.) {tail}"
+                    );
                     compound_opened = true;
                 }
             }
@@ -2012,19 +2046,13 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         }
     }
 
-    // 0c. Ultra-fast direct URL reflex (< 50 ms, zero LLM wait, zero EMPTY_A11Y_TREE error!)
+    // 0c. Ultra-fast direct URL reflex (CDP ~5-15 ms when available, else xdg-open < 50 ms)
     if !compound_opened {
         if let Some((url, display)) = try_extract_open_url(&effective_goal) {
-        let spawn_ok = Command::new("xdg-open")
-            .arg(&url)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok();
+        let (via, spawn_ok) = open_url_fastest(&cfg, &url).await;
         if spawn_ok {
             let reply = format!("Opening {display}.");
-            push_log(&state, "INFO", "FAST", format!("Opened URL directly: {url}")).await;
+            push_log(&state, "INFO", "FAST", format!("Opened URL directly via {via}: {url}")).await;
             let _ = state.events_tx.send(
                 json!({
                     "type": "run_finished",
@@ -2113,10 +2141,20 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         if !(asks_about_screen(&effective_goal) || req.vision) {
             speak_cue_async(&state, &cfg, req.voice, "Let me check.");
         }
-        match qwen4
-            .chat_reply(&effective_goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
-            .await
-        {
+        let chat_res = if cfg.models.fast_model.enabled && screenshot_uri.is_none() {
+            match Qwen4Client::new(cfg.models.fast_model.as_qwen_compat_config()) {
+                Ok(fm) => match fm.chat_reply(&effective_goal, screen_ctx.as_deref(), None).await {
+                    Ok(ok) => Ok(ok),
+                    Err(_) => qwen4.chat_reply(&effective_goal, screen_ctx.as_deref(), None).await,
+                },
+                Err(_) => qwen4.chat_reply(&effective_goal, screen_ctx.as_deref(), None).await,
+            }
+        } else {
+            qwen4
+                .chat_reply(&effective_goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
+                .await
+        };
+        match chat_res {
             Ok((reply, usage)) => {
                 push_log(
                     &state,

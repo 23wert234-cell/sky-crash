@@ -31,6 +31,15 @@ hard_recovery_max_tokens = 1024
 timeout_s = 25.0
 supports_vision = true
 
+[models.fast_model]
+enabled = false                          # Set true if running a tiny fast LLM (e.g. Qwen3-1.7B / Qwen2.5-3B)
+base_url = "http://127.0.0.1:8081/v1"
+api_key = "local-fast"
+model = "qwen3-1.7b"
+temperature = 0.0
+max_tokens = 160
+timeout_s = 8.0
+
 [audio.asr]
 enabled = true
 base_url = "http://192.168.4.137:8010/v1"
@@ -79,6 +88,7 @@ kde_shm_dir = "/dev/shm"
 
 [actuation]
 ydotool_socket = ""                      # Empty -> auto-detect .ydotool_socket / ydotool.sock
+browser_cdp_url = "http://127.0.0.1:9222" # Chromium/Helium/Brave remote debugging port (Playwright-speed DOM actions)
 keyboard_layout = "us"
 ascii_direct_type_max_len = 80
 scale_x = 1.0

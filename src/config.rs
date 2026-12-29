@@ -96,11 +96,62 @@ impl Default for Qwen4Config {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FastModelConfig {
+    /// Optional ultra-fast small LLM (e.g. Qwen3-1.7B, Qwen2.5-3B-Instruct, Hammer2.1-1.5B)
+    /// used for instant conversational replies and Tier 1 fast tool calls before falling back to Qwen4.
+    pub enabled: bool,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub temperature: f64,
+    pub max_tokens: u32,
+    pub timeout_s: f64,
+}
+
+impl Default for FastModelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://127.0.0.1:8081/v1".to_string(),
+            api_key: "local-fast".to_string(),
+            model: "qwen3-1.7b".to_string(),
+            temperature: 0.0,
+            max_tokens: 160,
+            timeout_s: 8.0,
+        }
+    }
+}
+
+impl FastModelConfig {
+    /// Convert into a `Qwen4Config` configured for pure non-thinking ultra-fast tool calls/chat.
+    pub fn as_qwen_compat_config(&self) -> Qwen4Config {
+        Qwen4Config {
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            fast_reasoning_effort: "none".to_string(),
+            smart_reasoning_effort: "none".to_string(),
+            hard_recovery_effort: "none".to_string(),
+            preserve_thinking: false,
+            fast_temperature: self.temperature,
+            smart_temperature: self.temperature,
+            fast_max_tokens: self.max_tokens,
+            smart_max_tokens: self.max_tokens.max(128),
+            hard_recovery_max_tokens: self.max_tokens.max(256),
+            timeout_s: self.timeout_s,
+            supports_vision: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
     pub d1_omni: D1OmniConfig,
     pub qwen4: Qwen4Config,
+    pub fast_model: FastModelConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +297,7 @@ impl Default for VisionConfig {
 #[serde(default)]
 pub struct ActuationConfig {
     pub ydotool_socket: String,
+    pub browser_cdp_url: String,
     pub keyboard_layout: String,
     pub ascii_direct_type_max_len: usize,
     pub scale_x: f64,
@@ -259,6 +311,7 @@ impl Default for ActuationConfig {
     fn default() -> Self {
         Self {
             ydotool_socket: String::new(),
+            browser_cdp_url: "http://127.0.0.1:9222".to_string(),
             keyboard_layout: "us".to_string(),
             ascii_direct_type_max_len: 80,
             scale_x: 1.0,
