@@ -238,10 +238,11 @@ impl Qwen4Client {
             &self.cfg.smart_reasoning_effort
         };
         let max_tokens = if hard_recovery {
-            self.cfg.hard_recovery_max_tokens.max(4096)
+            self.cfg.hard_recovery_max_tokens.clamp(256, 1536)
         } else {
-            self.cfg.smart_max_tokens.max(3072)
+            self.cfg.smart_max_tokens.clamp(128, 1024)
         };
+        let enable_thinking = effort != "none";
 
         let body = json!({
             "model": self.cfg.model,
@@ -251,7 +252,8 @@ impl Qwen4Client {
             "max_tokens": max_tokens,
             "reasoning_effort": effort,
             "chat_template_kwargs": {
-                "preserve_thinking": self.cfg.preserve_thinking
+                "enable_thinking": enable_thinking,
+                "preserve_thinking": self.cfg.preserve_thinking && enable_thinking
             }
         });
 
@@ -272,7 +274,7 @@ impl Qwen4Client {
                     "messages": messages,
                     "temperature": 0.0,
                     "top_p": 0.9,
-                    "max_tokens": 1024,
+                    "max_tokens": 512,
                     "reasoning_effort": "none",
                     "chat_template_kwargs": {
                         "enable_thinking": false,
