@@ -1925,6 +1925,11 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let mut effective_goal = req.goal.clone();
     let mut compound_opened = false;
     if let Some((head, tail)) = split_compound_command(&req.goal) {
+        let comp_for_wait = create_compositor_adapter(&cfg).ok();
+        let before_win = match comp_for_wait.as_ref() {
+            Some(c) => c.get_active_window().await.ok(),
+            None => None,
+        };
         if let Some((display, bins)) = try_extract_open_app(&head) {
             if spawn_first_available(bins).is_some() {
                 push_log(
@@ -1935,10 +1940,21 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                 )
                 .await;
                 speak_cue_async(&state, &cfg, req.voice, "Opening it, then working on it.");
-                tokio::select! {
-                    biased;
-                    _ = ks.notified() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                if let Some(ref c) = comp_for_wait {
+                    let _ = crate::actuation::settle::wait_for_window_change(
+                        c.as_ref(),
+                        before_win.as_ref(),
+                        50,
+                        1200,
+                        &ks,
+                    )
+                    .await;
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = ks.notified() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(600)) => {}
+                    }
                 }
                 effective_goal = format!(
                     "(Already opened {display} — do NOT reopen a browser or call launch_app.) {tail}"
@@ -1958,11 +1974,22 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                     )
                     .await;
                     speak_cue_async(&state, &cfg, req.voice, "Opening it, then working on it.");
-                    let settle_ms = if via == "cdp" { 700 } else { 1500 };
-                    tokio::select! {
-                        biased;
-                        _ = ks.notified() => return,
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(settle_ms)) => {}
+                    let max_wait = if via == "cdp" { 700 } else { 1400 };
+                    if let Some(ref c) = comp_for_wait {
+                        let _ = crate::actuation::settle::wait_for_window_change(
+                            c.as_ref(),
+                            before_win.as_ref(),
+                            50,
+                            max_wait,
+                            &ks,
+                        )
+                        .await;
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = ks.notified() => return,
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(max_wait / 2)) => {}
+                        }
                     }
                     effective_goal = format!(
                         "(Already opened {display} — do NOT reopen a browser or call launch_app.) {tail}"

@@ -4,10 +4,10 @@ use crate::types::{UIDiff, UISnapshot};
 use std::collections::{HashMap, HashSet};
 
 pub fn compute_ui_diff(prev: &UISnapshot, curr: &UISnapshot) -> UIDiff {
-    let changed = prev.ui_hash != curr.ui_hash;
     let window_changed = prev.window.window_id != curr.window.window_id
         || prev.window.title != curr.window.title
         || prev.window.app_class != curr.window.app_class;
+    let changed = prev.ui_hash != curr.ui_hash || window_changed;
 
     let prev_keys: HashSet<(&str, &str)> = prev
         .elements
@@ -108,5 +108,15 @@ mod tests {
         assert_eq!(diff.added_count, 2);
         assert_eq!(diff.removed_count, 1);
         assert_eq!(diff.to_compact_string(), "ui=CHANGED(+2,-1)");
+    }
+
+    #[test]
+    fn marks_changed_when_only_window_title_changes() {
+        let a = make_snap("samehash", &[]);
+        let mut b = make_snap("samehash", &[]);
+        b.window.title = "Inbox — Gmail".to_string();
+        let diff = compute_ui_diff(&a, &b);
+        assert!(diff.window_changed);
+        assert!(diff.changed);
     }
 }

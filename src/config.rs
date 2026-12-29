@@ -289,8 +289,8 @@ impl Default for PerceptionConfig {
             extraction_deadline_ms: 150,
             min_box_size_px: 4,
             min_elements_before_vision: 3,
-            settle_polls_ms: vec![60, 140, 260],
-            settle_deadline_ms: 300,
+            settle_polls_ms: vec![35, 90, 180],
+            settle_deadline_ms: 220,
         }
     }
 }

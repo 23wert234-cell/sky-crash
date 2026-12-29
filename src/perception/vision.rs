@@ -127,7 +127,7 @@ pub async fn capture_window_vision(
         CompositorType::Hyprland => {
             let geom = format!("{},{} {}x{}", win.x, win.y, win.width, win.height);
             let out = Command::new("grim")
-                .args(["-g", &geom, "-"])
+                .args(["-t", "jpeg", "-q", "72", "-g", &geom, "-"])
                 .output()
                 .await
                 .context("Failed executing grim")?;
@@ -135,7 +135,7 @@ pub async fn capture_window_vision(
                 out.stdout
             } else {
                 let fallback = Command::new("grim")
-                    .args(["-o", &win.monitor_name, "-"])
+                    .args(["-t", "jpeg", "-q", "72", "-o", &win.monitor_name, "-"])
                     .output()
                     .await
                     .context("grim monitor fallback failed")?;
@@ -147,7 +147,7 @@ pub async fn capture_window_vision(
         }
         CompositorType::KdePlasma => {
             let tmp = PathBuf::from(&cfg.kde_shm_dir)
-                .join(format!("skycrash_{}.png", uuid::Uuid::new_v4()));
+                .join(format!("skycrash_{}.jpg", uuid::Uuid::new_v4()));
             let tmp_str = tmp.to_string_lossy().to_string();
             let status = Command::new("spectacle")
                 .args(["-b", "-n", "-a", "-o", &tmp_str])
