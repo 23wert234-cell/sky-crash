@@ -77,7 +77,7 @@ impl DexterClient {
         instruction: &str,
         frame: &VisionFrame,
     ) -> Result<(DexterDecision, u64)> {
-        let url = format!("{}/predict", self.base());
+        let url = format!("{}/v1/step", self.base());
         let body = json!({
             "model": self.cfg.model,
             "instruction": instruction,

@@ -455,9 +455,9 @@
               <span>Motor — Dexter-1-0.8B (Click/Drag)</span>
               <label class="toggle-pill" style="margin:0;"><input id="c_dx_en" type="checkbox" /><span>Enabled</span></label>
             </div>
-            <div class="field"><label>Base URL</label><input id="c_dx_url" type="text" placeholder="http://192.168.4.137:8040" /></div>
+            <div class="field"><label>Base URL</label><input id="c_dx_url" type="text" placeholder="http://192.168.4.157:8767" /></div>
             <div class="grid-2">
-              <div class="field"><label>Model ID</label><input id="c_dx_model" type="text" placeholder="dexter-1-0.8b" /></div>
+              <div class="field"><label>Model ID</label><input id="c_dx_model" type="text" placeholder="dexter-1" /></div>
               <div class="field"><label>Min Confidence</label><input id="c_dx_conf" type="number" step="0.05" placeholder="0.45" /></div>
             </div>
           </div>
@@ -598,10 +598,10 @@ async function loadConfig() {
   document.getElementById('c_fm_url').value = fm.base_url || 'http://192.168.4.157:8081/v1';
   document.getElementById('c_fm_model').value = fm.model || 'lfm-1.7b';
   document.getElementById('c_fm_key').value = fm.api_key || 'local-fast';
-  const dx = loadedConfig.models.dexter || { enabled: false, base_url: 'http://192.168.4.137:8040', model: 'dexter-1-0.8b', min_confidence: 0.45 };
+  const dx = loadedConfig.models.dexter || { enabled: false, base_url: 'http://192.168.4.157:8767', model: 'dexter-1', min_confidence: 0.45 };
   document.getElementById('c_dx_en').checked = !!dx.enabled;
-  document.getElementById('c_dx_url').value = dx.base_url || 'http://192.168.4.137:8040';
-  document.getElementById('c_dx_model').value = dx.model || 'dexter-1-0.8b';
+  document.getElementById('c_dx_url').value = dx.base_url || 'http://192.168.4.157:8767';
+  document.getElementById('c_dx_model').value = dx.model || 'dexter-1';
   document.getElementById('c_dx_conf').value = dx.min_confidence ?? 0.45;
   document.getElementById('c_asr_url').value = loadedConfig.audio.asr.base_url;
   document.getElementById('c_asr_model').value = loadedConfig.audio.asr.model;

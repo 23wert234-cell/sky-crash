@@ -161,8 +161,8 @@ impl Default for DexterConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            base_url: "http://192.168.4.137:8040".to_string(),
-            model: "dexter-1-0.8b".to_string(),
+            base_url: "http://192.168.4.157:8767".to_string(),
+            model: "dexter-1".to_string(),
             timeout_s: 4.0,
             min_confidence: 0.45,
         }
@@ -410,6 +410,7 @@ impl Default for SecurityConfig {
                 "192.168.4.137".to_string(),
                 "192.168.4.148".to_string(),
                 "192.168.4.157".to_string(),
+                "172.17.0.3".to_string(),
             ],
             policy: "confirm_high".to_string(),
             confirm_backend: "cli".to_string(),

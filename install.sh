@@ -111,6 +111,9 @@ else
   sed -i 's|max_dim_s2 = 1024|max_dim_s2 = 768|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
   sed -i 's|jpeg_quality = 80|jpeg_quality = 65|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
   sed -i 's|timeout_s = 90.0|timeout_s = 25.0|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|http://192.168.4.137:8040|http://192.168.4.157:8767|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|model = "dexter-1-0.8b"|model = "dexter-1"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|\["127.0.0.1", "localhost", "192.168.4.137", "192.168.4.148"\]|["127.0.0.1", "localhost", "192.168.4.137", "192.168.4.148", "192.168.4.157", "172.17.0.3"]|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
 fi
 
 # 3. Install carbon-fiber SVG app icon

@@ -255,7 +255,7 @@
       <div class="field"><label>Qwen4 Model ID</label><input id="e_q4_m" /></div>
       <div class="field"><label>Fast Model (LFM 1.7B) URL</label><input id="e_fm" placeholder="http://192.168.4.157:8081/v1" /></div>
       <div class="field"><label>Fast Model ID</label><input id="e_fm_m" placeholder="lfm-1.7b" /></div>
-      <div class="field"><label>Dexter-1-0.8B URL</label><input id="e_dx" placeholder="http://192.168.4.137:8040" /></div>
+      <div class="field"><label>Dexter-1 URL</label><input id="e_dx" placeholder="http://192.168.4.157:8767" /></div>
       <div class="field"><label>Cohere ASR URL</label><input id="e_asr" /></div>
       <div class="field"><label>Pokka TTS URL</label><input id="e_tts" /></div>
       <div class="row" style="margin-top:4px;">
@@ -390,7 +390,7 @@ async function loadQuickConfig() {
   document.getElementById('e_fm').value = fm.base_url || 'http://192.168.4.157:8081/v1';
   document.getElementById('e_fm_m').value = fm.model || 'lfm-1.7b';
   const dx = loadedCfg.models.dexter || {};
-  document.getElementById('e_dx').value = dx.base_url || 'http://192.168.4.137:8040';
+  document.getElementById('e_dx').value = dx.base_url || 'http://192.168.4.157:8767';
   document.getElementById('e_asr').value = loadedCfg.audio.asr.base_url;
   document.getElementById('e_tts').value = loadedCfg.audio.tts.base_url;
 }
@@ -422,7 +422,7 @@ async function pingHealth() {
     ['d1-omni (:8030)', !!d.d1_omni, d.d1_omni ? `${d.d1_ms}ms` : 'OFFLINE'],
     ['Qwen4   (:8080)', !!d.qwen4, d.qwen4 ? `${d.qwen4_ms}ms` : 'OFFLINE'],
     ['LFM Fast (:8081)', !!d.fast_model, d.fast_model_enabled ? (d.fast_model ? 'READY' : 'OFFLINE') : 'DISABLED'],
-    ['Dexter  (:8040)', !!d.dexter, d.dexter_enabled ? (d.dexter ? 'READY' : 'OFFLINE') : 'DISABLED'],
+    ['Dexter  (:8767)', !!d.dexter, d.dexter_enabled ? (d.dexter ? 'READY' : 'OFFLINE') : 'DISABLED'],
     ['Browser CDP', !!d.cdp, d.cdp ? 'READY' : 'OFF'],
     ['ASR     (:8010)', !!d.asr, d.asr ? `${d.asr_ms}ms` : 'OFFLINE'],
     ['TTS     (:8020)', !!d.tts, d.tts ? `${d.tts_ms}ms` : 'OFFLINE'],

@@ -41,9 +41,9 @@ max_tokens = 160
 timeout_s = 8.0
 
 [models.dexter]
-enabled = false                          # Set true if running SteelmanLabs/Dexter-1-0.8B server
-base_url = "http://192.168.4.137:8040"
-model = "dexter-1-0.8b"
+enabled = false                          # Set true for WaveCut/Dexter-1-0.8B-NInfer-all INT8
+base_url = "http://192.168.4.157:8767"
+model = "dexter-1"
 timeout_s = 4.0
 min_confidence = 0.45
 
@@ -106,7 +106,7 @@ click_settle_delay_ms = 15
 
 [security]
 allow_remote_models = false
-allowed_model_hosts = ["127.0.0.1", "localhost", "192.168.4.137", "192.168.4.148"]
+allowed_model_hosts = ["127.0.0.1", "localhost", "192.168.4.137", "192.168.4.148", "192.168.4.157", "172.17.0.3"]
 policy = "confirm_high"                  # "auto" | "confirm_high" | "confirm_all"
 confirm_backend = "cli"                  # "cli" | "voice" | "kdialog" | "zenity"
 confirm_timeout_s = 30
