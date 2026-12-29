@@ -1619,6 +1619,57 @@ fn spawn_system_update_terminal() -> Option<&'static str> {
     None
 }
 
+fn try_match_desktop_reflex(goal: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
+    let cleaned = goal
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .to_ascii_lowercase();
+    match cleaned.as_str() {
+        "pause" | "play" | "resume" | "play pause" | "pause music" | "play music"
+        | "toggle music" => Some(("Toggled playback.", "playerctl", &["play-pause"])),
+        "next track" | "skip song" | "next song" | "skip track" => {
+            Some(("Skipping track.", "playerctl", &["next"]))
+        }
+        "previous track" | "prev track" | "previous song" | "prev song" => {
+            Some(("Previous track.", "playerctl", &["previous"]))
+        }
+        "mute" | "unmute" | "toggle mute" => Some((
+            "Toggled mute.",
+            "wpctl",
+            &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"],
+        )),
+        "volume up" | "louder" | "turn it up" => Some((
+            "Volume up.",
+            "wpctl",
+            &["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "10%+"],
+        )),
+        "volume down" | "quieter" | "turn it down" => Some((
+            "Volume down.",
+            "wpctl",
+            &["set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"],
+        )),
+        "next tab" | "switch tab" => Some(("Next tab.", "wtype", &["-M", "ctrl", "-k", "Tab", "-m", "ctrl"])),
+        "previous tab" | "prev tab" => Some((
+            "Previous tab.",
+            "wtype",
+            &["-M", "ctrl", "-M", "shift", "-k", "Tab", "-m", "shift", "-m", "ctrl"],
+        )),
+        "close tab" => Some(("Closed tab.", "wtype", &["-M", "ctrl", "-k", "w", "-m", "ctrl"])),
+        "new tab" => Some(("New tab.", "wtype", &["-M", "ctrl", "-k", "t", "-m", "ctrl"])),
+        "reopen tab" | "undo close tab" => Some((
+            "Reopened tab.",
+            "wtype",
+            &["-M", "ctrl", "-M", "shift", "-k", "t", "-m", "shift", "-m", "ctrl"],
+        )),
+        "refresh" | "reload" | "refresh page" | "reload page" => {
+            Some(("Reloading page.", "wtype", &["-M", "ctrl", "-k", "r", "-m", "ctrl"]))
+        }
+        "scroll down" => Some(("Scrolling down.", "wtype", &["-k", "Page_Down"])),
+        "scroll up" => Some(("Scrolling up.", "wtype", &["-k", "Page_Up"])),
+        _ => None,
+    }
+}
+
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
@@ -1666,6 +1717,40 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                 .to_string(),
             );
             speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
+            return;
+        }
+    }
+
+    // 0d. Instant desktop / media / tab reflex (< 50 ms, zero LLM wait)
+    if let Some((reply, program, args)) = try_match_desktop_reflex(&req.goal) {
+        let spawn_ok = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok();
+        if spawn_ok {
+            push_log(
+                &state,
+                "INFO",
+                "FAST",
+                format!("Desktop reflex: {program} {args:?}"),
+            )
+            .await;
+            let _ = state.events_tx.send(
+                json!({
+                    "type": "run_finished",
+                    "status": "Done",
+                    "summary": reply,
+                    "steps": 1,
+                    "d1_steps": 1,
+                    "qwen4_fast_steps": 0,
+                    "qwen4_smart_steps": 0
+                })
+                .to_string(),
+            );
+            speak_reply_if_enabled(&state, &cfg, req.voice, reply).await;
             return;
         }
     }
@@ -1997,6 +2082,16 @@ mod tests {
         assert!(try_is_system_update("Upgrade Arch."));
         assert!(try_is_system_update("run pacman -Syu"));
         assert!(!try_is_system_update("hello there"));
+    }
+
+    #[test]
+    fn fast_desktop_reflex_matches_media_volume_and_tabs() {
+        assert_eq!(try_match_desktop_reflex("pause music").map(|x| x.0), Some("Toggled playback."));
+        assert_eq!(try_match_desktop_reflex("Next tab.").map(|x| x.0), Some("Next tab."));
+        assert_eq!(try_match_desktop_reflex("volume up").map(|x| x.0), Some("Volume up."));
+        assert_eq!(try_match_desktop_reflex("close tab").map(|x| x.0), Some("Closed tab."));
+        assert_eq!(try_match_desktop_reflex("scroll down").map(|x| x.0), Some("Scrolling down."));
+        assert_eq!(try_match_desktop_reflex("tell me a joke"), None);
     }
 
     #[test]
