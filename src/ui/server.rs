@@ -622,6 +622,15 @@ pub async fn serve_ui(
         mic_muted: Arc::new(AtomicBool::new(false)),
         active_tts_cancel: Arc::new(Mutex::new(None)),
     };
+
+    // Auto-start ydotoold in the background if its socket isn't up yet.
+    {
+        let st = state.clone();
+        let sock = cfg.actuation.resolved_ydotool_socket();
+        tokio::spawn(async move {
+            ensure_ydotoold_running(&st, &sock).await;
+        });
+    }
     push_log(
         &state,
         "INFO",
@@ -1670,6 +1679,55 @@ fn try_match_desktop_reflex(goal: &str) -> Option<(&'static str, &'static str, &
     }
 }
 
+async fn ensure_ydotoold_running(state: &UiState, sock: &std::path::Path) {
+    if sock.exists() {
+        return;
+    }
+    // 1. Try systemd user service first (works when install.sh created ydotool.service).
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(1500),
+        Command::new("systemctl")
+            .args(["--user", "start", "ydotool.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    if sock.exists() {
+        push_log(
+            state,
+            "INFO",
+            "YDOTOOL",
+            format!("Auto-started ydotool.service ({})", sock.display()),
+        )
+        .await;
+        return;
+    }
+    // 2. Fallback: spawn ydotoold directly when /dev/uinput is accessible without sudo.
+    let sock_str = sock.to_string_lossy().to_string();
+    if Command::new("ydotoold")
+        .args(["--socket-path", &sock_str, "--socket-perm=0600"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        if sock.exists() {
+            push_log(
+                state,
+                "INFO",
+                "YDOTOOL",
+                format!("Auto-started ydotoold ({})", sock.display()),
+            )
+            .await;
+        }
+    }
+}
+
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
@@ -1904,6 +1962,9 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         speak_cue_async(&state, &cfg, req.voice, "Working on it.");
     }
 
+    if !cfg.actuation.resolved_ydotool_socket().exists() {
+        ensure_ydotoold_running(&state, &cfg.actuation.resolved_ydotool_socket()).await;
+    }
     if !cfg.actuation.resolved_ydotool_socket().exists() {
         push_log(
             &state,

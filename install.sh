@@ -194,13 +194,46 @@ fi
 if command -v ydotoold >/dev/null 2>&1; then
   if ! id -nG "$USER" 2>/dev/null | grep -qw input; then
     sudo usermod -aG input "$USER" || true
-    echo "      Added $USER to 'input' group (re-login or reboot to apply)"
+    echo "      Added $USER to 'input' group (re-login or reboot once to apply)"
   fi
+
+  # Ensure uinput loads on boot and is writable by the 'input' group (no sudo needed for ydotoold!)
+  if [ ! -f /etc/modules-load.d/uinput.conf ]; then
+    echo "uinput" | sudo tee /etc/modules-load.d/uinput.conf >/dev/null || true
+  fi
+  sudo modprobe uinput >/dev/null 2>&1 || true
+  if [ ! -f /etc/udev/rules.d/80-uinput.rules ]; then
+    echo 'KERNEL=="uinput", GROUP="input", MODE="0660", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/80-uinput.rules >/dev/null || true
+    sudo udevadm control --reload-rules >/dev/null 2>&1 || true
+    sudo udevadm trigger --name-match=uinput >/dev/null 2>&1 || true
+  fi
+
+  # Always ensure a working systemd --user ydotool.service exists (Arch/CachyOS often lack one!)
   if command -v systemctl >/dev/null 2>&1; then
-    if systemctl --user list-unit-files ydotool.service >/dev/null 2>&1 && systemctl --user list-unit-files ydotool.service | grep -q ydotool; then
-      systemctl --user enable --now ydotool.service >/dev/null 2>&1 || true
-    elif systemctl list-unit-files ydotool.service >/dev/null 2>&1 && systemctl list-unit-files ydotool.service | grep -q ydotool; then
+    YDOTOOLD_BIN="$(command -v ydotoold)"
+    if systemctl list-unit-files ydotool.service >/dev/null 2>&1 && systemctl list-unit-files ydotool.service | grep -q '^ydotool\.service'; then
       sudo systemctl enable --now ydotool.service >/dev/null 2>&1 || true
+    else
+      USER_UNIT_DIR="$HOME/.config/systemd/user"
+      mkdir -p "$USER_UNIT_DIR"
+      if ! systemctl --user list-unit-files ydotool.service >/dev/null 2>&1 || ! systemctl --user list-unit-files ydotool.service | grep -q '^ydotool\.service'; then
+        cat > "$USER_UNIT_DIR/ydotool.service" <<UNITEOF
+[Unit]
+Description=ydotool daemon for Sky Crash
+After=graphical-session.target
+
+[Service]
+ExecStart=${YDOTOOLD_BIN} --socket-path=%t/.ydotool_socket --socket-perm=0600
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNITEOF
+        echo "      Created $USER_UNIT_DIR/ydotool.service"
+      fi
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      systemctl --user enable --now ydotool.service >/dev/null 2>&1 || true
     fi
   fi
 fi
