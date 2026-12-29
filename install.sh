@@ -180,6 +180,31 @@ elif [ -f "$HYPR_CONF_DIR/hyprland.conf" ]; then
   fi
 fi
 
+# Auto-install and enable ydotool/ydotoold for mouse clicks, scroll, and drag
+if ! command -v ydotoold >/dev/null 2>&1; then
+  echo "      Installing ydotool (ydotoold)..."
+  if command -v pacman >/dev/null 2>&1; then
+    sudo pacman -S --needed --noconfirm ydotool || echo "      (Warning: could not auto-install ydotool via pacman)"
+  elif command -v apt-get >/dev/null 2>&1; then
+    sudo apt-get install -y ydotool ydotoold || echo "      (Warning: could not auto-install ydotool via apt-get)"
+  elif command -v dnf >/dev/null 2>&1; then
+    sudo dnf install -y ydotool || echo "      (Warning: could not auto-install ydotool via dnf)"
+  fi
+fi
+if command -v ydotoold >/dev/null 2>&1; then
+  if ! id -nG "$USER" 2>/dev/null | grep -qw input; then
+    sudo usermod -aG input "$USER" || true
+    echo "      Added $USER to 'input' group (re-login or reboot to apply)"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    if systemctl --user list-unit-files ydotool.service >/dev/null 2>&1 && systemctl --user list-unit-files ydotool.service | grep -q ydotool; then
+      systemctl --user enable --now ydotool.service >/dev/null 2>&1 || true
+    elif systemctl list-unit-files ydotool.service >/dev/null 2>&1 && systemctl list-unit-files ydotool.service | grep -q ydotool; then
+      sudo systemctl enable --now ydotool.service >/dev/null 2>&1 || true
+    fi
+  fi
+fi
+
 # Reload Hyprland config cleanly (removes any old windowrule warnings) and stop stale server
 command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
 pkill -x sky-crash >/dev/null 2>&1 || true
