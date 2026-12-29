@@ -420,7 +420,6 @@ impl Orchestrator {
         let mut consecutive_s2 = 0usize;
         let mut subgoal_steps = 0usize;
         let mut dexter_move_steps = 0usize;
-        let mut last_dexter_frame_at: Option<Instant> = None;
 
         let mut snap = self.desktop.perceive("s0000").await?;
         let mut pending_vision: Option<VisionFrame> = None;
@@ -629,18 +628,10 @@ impl Orchestrator {
 
             let mut chosen_action: Option<(TierName, ToolCall, f64, LLMUsage)> = None;
 
-            // FAST MOTOR: Dexter-1-0.8B ~1 FPS streaming steering + click loop!
+            // FAST MOTOR: Dexter-1-0.8B full-speed steering + click loop (no artificial FPS cap!).
             // Moves cursor on Move rows (max 5 consecutive moves) and clicks only when Dexter presses left/right.
             if escalate_reason.is_none() && unchanged_streak < 2 && dexter_move_steps < 5 {
                 if let (Some(ref dx), Some(ref vf)) = (&self.dexter, &pending_vision) {
-                    // Pace Dexter to ~1 FPS so video trajectory timing matches how it was trained.
-                    if let Some(prev_at) = last_dexter_frame_at {
-                        let elapsed = prev_at.elapsed();
-                        if elapsed < Duration::from_millis(1000) {
-                            tokio::time::sleep(Duration::from_millis(1000) - elapsed).await;
-                        }
-                    }
-                    last_dexter_frame_at = Some(Instant::now());
                     let active_sg = current_active_subgoal(&subgoals);
                     let instr = active_sg
                         .map(|s| s.description.as_str())
