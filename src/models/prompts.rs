@@ -20,7 +20,8 @@ Strict operating rules:
 7. Call `request_vision` if the target widget is missing from UI-DSL (canvas, image, custom widget).
 8. Call `escalate_to_system2` if the UI is stuck, ambiguous, or requires multi-step planning.
 9. Call `fail` only if the goal is impossible or blocked by an unrecoverable error.
-10. Never output explanatory prose; invoke exactly one tool."#;
+10. Never call `launch_app` to open a browser when a browser window is already active or the page was already opened; interact directly with the current screen or use `focus_window` / hotkeys.
+11. Never output explanatory prose; invoke exactly one tool."#;
 
 /// Immutable System Prompt for Tier 2 (Qwen4-35B-A3B Slow Smart Planner & Recovery Engine).
 /// Never interpolate timestamps, goals, or dynamic state into this constant.
@@ -50,7 +51,8 @@ Rules:
 2. Use `EXECUTE_ONE_THEN_S1` when you must perform one recovery or visually grounded action right now (set `override_action` to a valid tool call: `click`, `type_text`, `hotkey`, `scroll`, `focus_window`, `launch_app`, `wait`). For visual grounding without an `element_id`, pass normalized 0..1000 `x` and `y` coordinates in `click`.
 3. Use `COMPLETE` if the overall GOAL is already satisfied in the latest UI/screenshot.
 4. Use `ABORT` if the goal cannot be completed safely or is unrecoverable.
-5. Keep subgoals small, verifiable, and ordered. Do not repeat a failed action unchanged."#;
+5. Keep subgoals small, verifiable, and ordered. Do not repeat a failed action unchanged.
+6. Never call `launch_app` to open a browser when a browser window is already active or the requested page/app was already opened; interact directly with the current screen or use `focus_window` / hotkeys."#;
 
 /// Returns the deterministically sorted OpenAI-compatible tool definitions for Qwen4 Tier 1.
 ///

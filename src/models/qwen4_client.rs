@@ -195,6 +195,16 @@ impl Qwen4Client {
             .await
             .context("Qwen4 fast_tool_call invalid JSON")?;
         let usage = extract_usage(&v, started.elapsed().as_millis() as u64);
+        tracing::info!(
+            "Qwen4 fast_tool_call: {}ms | effort={} thinking={} max={} | prompt={} cached={} out={}",
+            usage.latency_ms,
+            self.cfg.fast_reasoning_effort,
+            enable_thinking,
+            self.cfg.fast_max_tokens.clamp(64, 256),
+            usage.prompt_tokens,
+            usage.cached_tokens,
+            usage.completion_tokens
+        );
 
         let msg = v
             .pointer("/choices/0/message")
@@ -313,6 +323,17 @@ impl Qwen4Client {
             .await
             .context("Qwen4 smart_plan_or_recover invalid JSON")?;
         let usage = extract_usage(&v, started.elapsed().as_millis() as u64);
+        tracing::info!(
+            "Qwen4 smart_plan_or_recover: {}ms | hard={} effort={} thinking={} max={} | prompt={} cached={} out={}",
+            usage.latency_ms,
+            hard_recovery,
+            effort,
+            enable_thinking,
+            max_tokens,
+            usage.prompt_tokens,
+            usage.cached_tokens,
+            usage.completion_tokens
+        );
 
         let content = v
             .pointer("/choices/0/message/content")

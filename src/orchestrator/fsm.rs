@@ -445,6 +445,8 @@ impl Orchestrator {
 
             let mut escalate_reason: Option<String> = None;
             let mut attach_vision = opts.force_vision;
+            let mut step_vision_ms: u64 = 0;
+            let mut step_ocr_ms: u64 = 0;
 
             // Pre-step deterministic escalation checks:
             // On empty/sparse AT-SPI2 trees (e.g. Helium/Electron/Discord), capture a screenshot
@@ -455,7 +457,9 @@ impl Orchestrator {
             {
                 attach_vision = true;
                 if pending_vision.is_none() {
+                    let vt = std::time::Instant::now();
                     pending_vision = self.desktop.capture_vision(&snap).await.ok();
+                    step_vision_ms = vt.elapsed().as_millis() as u64;
                 }
                 if snap.elements.len() < self.cfg.perception.min_elements_before_vision {
                     if let Some(ref vf) = pending_vision {
@@ -474,6 +478,7 @@ impl Orchestrator {
                                 .max()
                                 .map(|m| m + 1)
                                 .unwrap_or(1);
+                            let ot = std::time::Instant::now();
                             if let Ok(ocr_elems) =
                                 crate::perception::ocr::extract_ocr_elements_from_png(
                                     &img_bytes,
@@ -486,6 +491,7 @@ impl Orchestrator {
                                 )
                                 .await
                             {
+                                step_ocr_ms = ot.elapsed().as_millis() as u64;
                                 if !ocr_elems.is_empty() {
                                     let mut ocr_lines = String::new();
                                     for el in &ocr_elems {
@@ -761,7 +767,9 @@ impl Orchestrator {
                 }
                 let hard_recovery = consecutive_s2 >= 3;
                 if (attach_vision || hard_recovery) && pending_vision.is_none() {
+                    let vt = std::time::Instant::now();
                     pending_vision = self.desktop.capture_vision(&snap).await.ok();
+                    step_vision_ms = step_vision_ms.saturating_add(vt.elapsed().as_millis() as u64);
                 }
                 let msgs = history.build_messages(
                     QWEN4_SMART_SYSTEM_PROMPT,
@@ -952,6 +960,11 @@ impl Orchestrator {
 
             recent_keys.push((action.tool.clone(), action.args.to_string()));
             if let Some(ref tx) = self.event_tx {
+                let tps = if usage.latency_ms > 0 && usage.completion_tokens > 0 {
+                    (usage.completion_tokens as f64) / (usage.latency_ms as f64 / 1000.0)
+                } else {
+                    0.0
+                };
                 let _ = tx.send(
                     json!({
                         "type": "step",
@@ -963,9 +976,35 @@ impl Orchestrator {
                         "infer_ms": usage.latency_ms,
                         "cached_tokens": usage.cached_tokens,
                         "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "tok_per_s": tps,
+                        "vision_ms": step_vision_ms,
+                        "ocr_ms": step_ocr_ms,
                         "act_ms": act_ms,
                         "settle_ms": settle_ms,
                         "vision_used": vision_used
+                    })
+                    .to_string(),
+                );
+                let _ = tx.send(
+                    json!({
+                        "type": "log",
+                        "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                        "level": "INFO",
+                        "source": "PERF",
+                        "message": format!(
+                            "Step {step} [{tier:?}] infer={}ms (prompt={}tok, cached={}tok, out={}tok, {:.1} tok/s) · vision={}ms · ocr={}ms · act={}ms · settle={}ms · {}",
+                            usage.latency_ms,
+                            usage.prompt_tokens,
+                            usage.cached_tokens,
+                            usage.completion_tokens,
+                            tps,
+                            step_vision_ms,
+                            step_ocr_ms,
+                            act_ms,
+                            settle_ms,
+                            act_summary
+                        )
                     })
                     .to_string(),
                 );

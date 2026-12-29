@@ -1893,7 +1893,9 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                     _ = ks.notified() => return,
                     _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
                 }
-                effective_goal = tail.clone();
+                effective_goal = format!(
+                    "(Already opened {display} — do NOT reopen a browser or call launch_app.) {tail}"
+                );
                 compound_opened = true;
             }
         }
