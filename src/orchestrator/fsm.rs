@@ -154,6 +154,25 @@ impl DesktopBackend for LiveDesktopBackend {
         vision: Option<&VisionFrame>,
     ) -> Result<String, ActuationError> {
         match action.tool.as_str() {
+            "move_mouse" => {
+                if let (Some(nx), Some(ny)) = (
+                    action.args.get("x").and_then(|v| v.as_i64()),
+                    action.args.get("y").and_then(|v| v.as_i64()),
+                ) {
+                    let (sx, sy) = if let Some(frame) = vision {
+                        backproject_normalized_xy(nx as i32, ny as i32, frame)
+                    } else {
+                        (
+                            snap.window.x + ((nx as f64 / 1000.0) * snap.window.width as f64).round() as i32,
+                            snap.window.y + ((ny as f64 / 1000.0) * snap.window.height as f64).round() as i32,
+                        )
+                    };
+                    self.driver.move_absolute(sx, sy).await?;
+                    Ok(format!("MOVE @ ({sx},{sy})"))
+                } else {
+                    Err(ActuationError::InvalidArgs("move_mouse requires (x,y)".to_string()))
+                }
+            }
             "click" => {
                 let btn = match action.args.get("button").and_then(|v| v.as_str()) {
                     Some("right") => MouseButton::Right,
@@ -400,6 +419,8 @@ impl Orchestrator {
         let mut unchanged_streak = 0usize;
         let mut consecutive_s2 = 0usize;
         let mut subgoal_steps = 0usize;
+        let mut dexter_move_steps = 0usize;
+        let mut last_dexter_frame_at: Option<Instant> = None;
 
         let mut snap = self.desktop.perceive("s0000").await?;
         let mut pending_vision: Option<VisionFrame> = None;
@@ -454,6 +475,15 @@ impl Orchestrator {
                     if action_log.is_empty() {
                         let gl = goal.to_ascii_lowercase();
                         if gl.contains("find ") || gl.contains("click ") || gl.contains("search ") || gl.contains("play ") {
+                            saw_own_hud = true;
+                        }
+                    } else {
+                        let gl = goal.to_ascii_lowercase();
+                        let needs_click_nav = gl.contains("click ") || gl.contains("first video");
+                        let saw_win_change = action_log
+                            .iter()
+                            .any(|e| e.diff_summary.contains("win") && e.action_summary.starts_with("click("));
+                        if needs_click_nav && !saw_win_change {
                             saw_own_hud = true;
                         }
                     }
@@ -599,10 +629,18 @@ impl Orchestrator {
 
             let mut chosen_action: Option<(TierName, ToolCall, f64, LLMUsage)> = None;
 
-            // FAST MOTOR: Dexter-1-0.8B direct pixel action (skips OCR and Qwen4 vision!)
-            // Stop calling Dexter if 2 consecutive actions left the UI unchanged so we never loop!
-            if escalate_reason.is_none() && unchanged_streak < 2 {
+            // FAST MOTOR: Dexter-1-0.8B ~1 FPS streaming steering + click loop!
+            // Moves cursor on Move rows (max 5 consecutive moves) and clicks only when Dexter presses left/right.
+            if escalate_reason.is_none() && unchanged_streak < 2 && dexter_move_steps < 5 {
                 if let (Some(ref dx), Some(ref vf)) = (&self.dexter, &pending_vision) {
+                    // Pace Dexter to ~1 FPS so video trajectory timing matches how it was trained.
+                    if let Some(prev_at) = last_dexter_frame_at {
+                        let elapsed = prev_at.elapsed();
+                        if elapsed < Duration::from_millis(1000) {
+                            tokio::time::sleep(Duration::from_millis(1000) - elapsed).await;
+                        }
+                    }
+                    last_dexter_frame_at = Some(Instant::now());
                     let active_sg = current_active_subgoal(&subgoals);
                     let instr = active_sg
                         .map(|s| s.description.as_str())
@@ -622,6 +660,11 @@ impl Orchestrator {
                         }
                         Ok((dec, ms)) => {
                             if let Some(tc) = dx.to_tool_call(&dec, vf) {
+                                if tc.tool == "move_mouse" {
+                                    dexter_move_steps += 1;
+                                } else {
+                                    dexter_move_steps = 0;
+                                }
                                 if let Some(ref tx) = self.event_tx {
                                     let _ = tx.send(
                                         json!({
@@ -1204,7 +1247,7 @@ impl Orchestrator {
             if diff.changed {
                 unchanged_streak = 0;
                 consecutive_s2 = 0;
-            } else {
+            } else if action.tool != "move_mouse" {
                 unchanged_streak += 1;
             }
             subgoal_steps += 1;

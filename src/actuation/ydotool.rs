@@ -172,8 +172,22 @@ impl YdotoolDriver {
         if is_kde {
             self.run_ydotool(&["mousemove", "--", "-9999", "-9999"])
                 .await?;
-            tokio::time::sleep(Duration::from_millis(12)).await;
-            return self.run_ydotool(&["mousemove", "--", &xs, &ys]).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Move in small bounded chunks (<= 64 px) so KWin's Adaptive pointer
+            // acceleration does not overshoot into the toolbar or wrong monitor!
+            let mut rem_x = cx;
+            let mut rem_y = cy;
+            const MAX_CHUNK: i32 = 64;
+            while rem_x > 0 || rem_y > 0 {
+                let sx = rem_x.min(MAX_CHUNK);
+                let sy = rem_y.min(MAX_CHUNK);
+                let sxs = sx.to_string();
+                let sys = sy.to_string();
+                self.run_ydotool(&["mousemove", "--", &sxs, &sys]).await?;
+                rem_x -= sx;
+                rem_y -= sy;
+            }
+            return Ok(());
         }
 
         self.run_ydotool(&["mousemove", "--absolute", "-x", &xs, "-y", &ys])

@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DexterDecision {
+    Move {
+        x: i32,
+        y: i32,
+        confidence: f64,
+    },
     Click {
         x: i32,
         y: i32,
@@ -149,6 +154,17 @@ impl DexterClient {
     /// `LiveDesktopBackend::execute_tool` performs the single back-projection to global pixels.
     pub fn to_tool_call(&self, dec: &DexterDecision, _frame: &VisionFrame) -> Option<ToolCall> {
         match dec {
+            DexterDecision::Move {
+                x,
+                y,
+                confidence,
+            } if *confidence >= self.cfg.min_confidence => Some(ToolCall {
+                tool: "move_mouse".to_string(),
+                args: json!({
+                    "x": x,
+                    "y": y
+                }),
+            }),
             DexterDecision::Click {
                 x,
                 y,
@@ -292,8 +308,15 @@ pub fn parse_dexter_response(v: &Value) -> DexterDecision {
                 confidence: 0.85,
             };
         }
-        // Do NOT synthesize a fake click when Dexter didn't actually press a button or scroll!
-        let _ = last_xy;
+        // Steering trajectory without button press: move the cursor smoothly (DO NOT click!)
+        // so the next ~1 FPS frame lets Dexter close in and press `left > 0.5` like trained.
+        if let Some((x, y)) = last_xy {
+            return DexterDecision::Move {
+                x: to_norm_1000(x),
+                y: to_norm_1000(y),
+                confidence: 0.75,
+            };
+        }
         return DexterDecision::None;
     }
 
@@ -432,7 +455,14 @@ mod tests {
             ],
             "step_status": "none"
         });
-        assert_eq!(parse_dexter_response(&no_click), DexterDecision::None);
+        assert_eq!(
+            parse_dexter_response(&no_click),
+            DexterDecision::Move {
+                x: 264,
+                y: 208,
+                confidence: 0.75
+            }
+        );
     }
 
     #[test]
