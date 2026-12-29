@@ -20,15 +20,15 @@ base_url = "http://192.168.4.148:8080/v1"
 api_key = "local-qwen4"
 model = "qwen4-35b-a3b-strata"
 fast_reasoning_effort = "none"           # "none" | "low"
-smart_reasoning_effort = "low"           # "low" | "medium" | "high"
-hard_recovery_effort = "medium"
+smart_reasoning_effort = "none"          # "none" | "low" | "medium" | "high"
+hard_recovery_effort = "low"
 preserve_thinking = false
 fast_temperature = 0.0
-smart_temperature = 0.2
-fast_max_tokens = 200
-smart_max_tokens = 3072
-hard_recovery_max_tokens = 4096
-timeout_s = 90.0
+smart_temperature = 0.1
+fast_max_tokens = 160
+smart_max_tokens = 512
+hard_recovery_max_tokens = 1024
+timeout_s = 25.0
 supports_vision = true
 
 [audio.asr]
@@ -71,14 +71,14 @@ settle_polls_ms = [60, 140, 260]
 settle_deadline_ms = 300
 
 [vision]
-max_dim_s2 = 1024
-jpeg_quality = 80
+max_dim_s2 = 768
+jpeg_quality = 65
 draw_som_overlay = true
 draw_grid_when_empty = true
 kde_shm_dir = "/dev/shm"
 
 [actuation]
-ydotool_socket = ""                      # Empty -> "${XDG_RUNTIME_DIR}/ydotool.sock"
+ydotool_socket = ""                      # Empty -> auto-detect .ydotool_socket / ydotool.sock
 keyboard_layout = "us"
 ascii_direct_type_max_len = 80
 scale_x = 1.0

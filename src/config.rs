@@ -82,15 +82,15 @@ impl Default for Qwen4Config {
             api_key: "local-qwen4".to_string(),
             model: "qwen4-35b-a3b-strata".to_string(),
             fast_reasoning_effort: "none".to_string(),
-            smart_reasoning_effort: "low".to_string(),
-            hard_recovery_effort: "medium".to_string(),
+            smart_reasoning_effort: "none".to_string(),
+            hard_recovery_effort: "low".to_string(),
             preserve_thinking: false,
             fast_temperature: 0.0,
-            smart_temperature: 0.2,
-            fast_max_tokens: 200,
-            smart_max_tokens: 3072,
-            hard_recovery_max_tokens: 4096,
-            timeout_s: 90.0,
+            smart_temperature: 0.1,
+            fast_max_tokens: 160,
+            smart_max_tokens: 512,
+            hard_recovery_max_tokens: 1024,
+            timeout_s: 25.0,
             supports_vision: true,
         }
     }
@@ -185,7 +185,7 @@ impl Default for OrchestratorConfig {
             invalid_tool_threshold: 2,
             default_max_s1_steps_per_subgoal: 8,
             max_consecutive_s2_escalations: 6,
-            action_log_limit: 15,
+            action_log_limit: 8,
         }
     }
 }
@@ -233,8 +233,8 @@ pub struct VisionConfig {
 impl Default for VisionConfig {
     fn default() -> Self {
         Self {
-            max_dim_s2: 1024,
-            jpeg_quality: 80,
+            max_dim_s2: 768,
+            jpeg_quality: 65,
             draw_som_overlay: true,
             draw_grid_when_empty: true,
             kde_shm_dir: "/dev/shm".to_string(),

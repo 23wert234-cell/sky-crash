@@ -760,7 +760,7 @@ impl Orchestrator {
                     });
                 }
                 let hard_recovery = consecutive_s2 >= 3;
-                if attach_vision || hard_recovery {
+                if (attach_vision || hard_recovery) && pending_vision.is_none() {
                     pending_vision = self.desktop.capture_vision(&snap).await.ok();
                 }
                 let msgs = history.build_messages(

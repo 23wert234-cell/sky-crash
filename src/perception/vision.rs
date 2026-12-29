@@ -24,7 +24,7 @@ pub fn process_screenshot_bytes(
 
     let max_dim = cfg.max_dim_s2.max(256);
     let resized: DynamicImage = if orig_w > max_dim || orig_h > max_dim {
-        img.resize(max_dim, max_dim, FilterType::Lanczos3)
+        img.resize(max_dim, max_dim, FilterType::Triangle)
     } else {
         img
     };
@@ -202,8 +202,8 @@ mod tests {
         };
         let cfg = VisionConfig::default();
         let frame = process_screenshot_bytes(&png_bytes, &win, &[], &cfg, 42).unwrap();
-        assert_eq!(frame.scaled_width, 1024);
-        assert_eq!(frame.scaled_height, 512);
+        assert_eq!(frame.scaled_width, 768);
+        assert_eq!(frame.scaled_height, 384);
         assert!(frame.data_uri.starts_with("data:image/jpeg;base64,"));
         assert_eq!(backproject_normalized_xy(500, 500, &frame), (700, 350));
     }

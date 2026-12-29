@@ -16,8 +16,10 @@ pub struct Qwen4Client {
 impl Qwen4Client {
     pub fn new(cfg: Qwen4Config) -> Result<Self> {
         let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(90.0)))
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(25.0)))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for Qwen4")?;
@@ -83,6 +85,7 @@ impl Qwen4Client {
             ],
             "temperature": 0.3,
             "max_tokens": 64,
+            "cache_prompt": true,
             "reasoning_effort": "none",
             "chat_template_kwargs": {
                 "enable_thinking": false,
@@ -126,6 +129,7 @@ impl Qwen4Client {
     /// Tier 1: Fast generative single tool call (`reasoning_effort = low/none`, `preserve_thinking = false`).
     pub async fn fast_tool_call(&self, messages: &[Value]) -> Result<(ToolCall, LLMUsage)> {
         let url = format!("{}/chat/completions", self.base());
+        let enable_thinking = self.cfg.fast_reasoning_effort != "none";
         let body = json!({
             "model": self.cfg.model,
             "messages": messages,
@@ -134,10 +138,12 @@ impl Qwen4Client {
             "parallel_tool_calls": false,
             "temperature": self.cfg.fast_temperature,
             "top_p": 1.0,
-            "max_tokens": self.cfg.fast_max_tokens,
+            "max_tokens": self.cfg.fast_max_tokens.clamp(64, 256),
+            "cache_prompt": true,
             "reasoning_effort": self.cfg.fast_reasoning_effort,
             "chat_template_kwargs": {
-                "preserve_thinking": self.cfg.preserve_thinking
+                "enable_thinking": enable_thinking,
+                "preserve_thinking": self.cfg.preserve_thinking && enable_thinking
             }
         });
 
@@ -160,7 +166,8 @@ impl Qwen4Client {
                     "tool_choice": "required",
                     "parallel_tool_calls": false,
                     "temperature": 0.0,
-                    "max_tokens": self.cfg.fast_max_tokens.min(200),
+                    "max_tokens": self.cfg.fast_max_tokens.min(180),
+                    "cache_prompt": true,
                     "reasoning_effort": "none",
                     "chat_template_kwargs": {
                         "enable_thinking": false,
@@ -238,9 +245,9 @@ impl Qwen4Client {
             &self.cfg.smart_reasoning_effort
         };
         let max_tokens = if hard_recovery {
-            self.cfg.hard_recovery_max_tokens.clamp(256, 1536)
+            self.cfg.hard_recovery_max_tokens.clamp(192, 1024)
         } else {
-            self.cfg.smart_max_tokens.clamp(128, 1024)
+            self.cfg.smart_max_tokens.clamp(128, 512)
         };
         let enable_thinking = effort != "none";
 
@@ -250,6 +257,7 @@ impl Qwen4Client {
             "temperature": self.cfg.smart_temperature,
             "top_p": 0.9,
             "max_tokens": max_tokens,
+            "cache_prompt": true,
             "reasoning_effort": effort,
             "chat_template_kwargs": {
                 "enable_thinking": enable_thinking,
@@ -274,7 +282,8 @@ impl Qwen4Client {
                     "messages": messages,
                     "temperature": 0.0,
                     "top_p": 0.9,
-                    "max_tokens": 512,
+                    "max_tokens": 384,
+                    "cache_prompt": true,
                     "reasoning_effort": "none",
                     "chat_template_kwargs": {
                         "enable_thinking": false,
@@ -547,6 +556,8 @@ mod tests {
         assert_eq!(usage.cached_tokens, 820);
         let req1 = rx.recv().await.unwrap();
         assert!(req1.contains("\"reasoning_effort\":\"none\""));
+        assert!(req1.contains("\"enable_thinking\":false"));
+        assert!(req1.contains("\"cache_prompt\":true"));
         assert!(req1.contains("\"preserve_thinking\":false"));
 
         let (plan, usage2) = client
@@ -557,6 +568,7 @@ mod tests {
         assert_eq!(plan.subgoals.len(), 1);
         assert_eq!(usage2.cached_tokens, 900);
         let req2 = rx.recv().await.unwrap();
-        assert!(req2.contains("\"reasoning_effort\":\"medium\""));
+        assert!(req2.contains("\"reasoning_effort\":\"low\""));
+        assert!(req2.contains("\"cache_prompt\":true"));
     }
 }

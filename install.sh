@@ -102,8 +102,15 @@ else
   sed -i 's|model = "sky-s2"|model = "qwen4-35b-a3b-strata"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
   sed -i 's|vad_rms_threshold = 450|vad_rms_threshold = 220|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
   sed -i 's|fast_reasoning_effort = "low"|fast_reasoning_effort = "none"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
-  sed -i 's|smart_reasoning_effort = "high"|smart_reasoning_effort = "low"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
-  sed -i 's|hard_recovery_effort = "xhigh"|hard_recovery_effort = "medium"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|smart_reasoning_effort = "high"|smart_reasoning_effort = "none"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|smart_reasoning_effort = "low"|smart_reasoning_effort = "none"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|hard_recovery_effort = "xhigh"|hard_recovery_effort = "low"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|hard_recovery_effort = "medium"|hard_recovery_effort = "low"|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|smart_max_tokens = 3072|smart_max_tokens = 512|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|hard_recovery_max_tokens = 4096|hard_recovery_max_tokens = 1024|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|max_dim_s2 = 1024|max_dim_s2 = 768|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|jpeg_quality = 80|jpeg_quality = 65|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
+  sed -i 's|timeout_s = 90.0|timeout_s = 25.0|g' "$CONFIG_DIR/config.toml" 2>/dev/null || true
 fi
 
 # 3. Install carbon-fiber SVG app icon
