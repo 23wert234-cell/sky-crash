@@ -35,6 +35,7 @@ pub enum DexterDecision {
 pub struct DexterClient {
     http: reqwest::Client,
     cfg: DexterConfig,
+    session_id: String,
 }
 
 impl DexterClient {
@@ -45,7 +46,16 @@ impl DexterClient {
             .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for Dexter")?;
-        Ok(Self { http, cfg })
+        let session_id = format!("skycrash-{}", uuid::Uuid::new_v4());
+        Ok(Self {
+            http,
+            cfg,
+            session_id,
+        })
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     pub fn config(&self) -> &DexterConfig {
@@ -79,6 +89,7 @@ impl DexterClient {
     ) -> Result<(DexterDecision, u64)> {
         let url = format!("{}/v1/step", self.base());
         let body = json!({
+            "session_id": self.session_id,
             "model": self.cfg.model,
             "instruction": instruction,
             "image": frame.data_uri,
