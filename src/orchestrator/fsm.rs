@@ -404,8 +404,11 @@ impl Orchestrator {
         let mut snap = self.desktop.perceive("s0000").await?;
         let mut pending_vision: Option<VisionFrame> = None;
 
-        // Initial Step-0 routing: upfront S2 planning when complex or empty a11y
-        if should_plan_upfront(goal, &snap, opts.plan_first) {
+        // Initial Step-0 routing: skip upfront S2 planning when Dexter is enabled (unless plan_first),
+        // and prefer fast_model (LFM3-Omni-2B) over Qwen4 when fast_model is enabled.
+        if (self.dexter.is_none() || opts.plan_first)
+            && should_plan_upfront(goal, &snap, opts.plan_first)
+        {
             if !snap.a11y_available || snap.elements.len() < self.cfg.perception.min_elements_before_vision || opts.force_vision {
                 pending_vision = self.desktop.capture_vision(&snap).await.ok();
             }
@@ -418,7 +421,28 @@ impl Orchestrator {
                 &snap.ui_dsl,
                 pending_vision.as_ref(),
             );
-            let (plan, _usage) = self.qwen4.smart_plan_or_recover(&msgs, false).await?;
+            let (plan, _usage) = if let Some(ref fm) = self.fast_model {
+                match fm.smart_plan_or_recover(&msgs, false).await {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        if let Some(ref tx) = self.event_tx {
+                            let _ = tx.send(
+                                json!({
+                                    "type": "log",
+                                    "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                    "level": "WARN",
+                                    "source": "LFM",
+                                    "message": format!("Step-0 plan failed on fast model, falling back to Qwen4: {e}")
+                                })
+                                .to_string(),
+                            );
+                        }
+                        self.qwen4.smart_plan_or_recover(&msgs, false).await?
+                    }
+                }
+            } else {
+                self.qwen4.smart_plan_or_recover(&msgs, false).await?
+            };
             qwen4_smart_steps += 1;
             match plan.strategy {
                 RecoveryStrategy::Complete => {
@@ -471,7 +495,10 @@ impl Orchestrator {
             // On empty/sparse AT-SPI2 trees (e.g. Helium/Electron/Discord), capture a screenshot
             // and run fast Tesseract OCR so visible buttons/tabs/links become clickable `UIElement`s
             // that Tier 0 `d1-omni` can pick and click directly without burning 10-20s in Tier 2!
-            if !snap.a11y_available
+            // When Dexter is enabled, always capture a vision frame so Dexter can act directly
+            // even on browsers (like Firefox/YouTube) that expose AT-SPI2 toolbar elements!
+            if self.dexter.is_some()
+                || !snap.a11y_available
                 || snap.elements.len() < self.cfg.perception.min_elements_before_vision
             {
                 attach_vision = true;
@@ -577,6 +604,18 @@ impl Orchestrator {
                         }
                         Ok((dec, ms)) => {
                             if let Some(tc) = dx.to_tool_call(&dec, vf) {
+                                if let Some(ref tx) = self.event_tx {
+                                    let _ = tx.send(
+                                        json!({
+                                            "type": "log",
+                                            "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                            "level": "INFO",
+                                            "source": "DEXTER",
+                                            "message": format!("Step {step} Dexter ({ms}ms): {}({})", tc.tool, tc.args)
+                                        })
+                                        .to_string(),
+                                    );
+                                }
                                 d1_steps += 1;
                                 chosen_action = Some((
                                     TierName::D1Omni,
@@ -589,6 +628,17 @@ impl Orchestrator {
                                         latency_ms: ms,
                                     },
                                 ));
+                            } else if let Some(ref tx) = self.event_tx {
+                                let _ = tx.send(
+                                    json!({
+                                        "type": "log",
+                                        "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                        "level": "WARN",
+                                        "source": "DEXTER",
+                                        "message": format!("Dexter returned low-conf/empty ({ms}ms): {dec:?}")
+                                    })
+                                    .to_string(),
+                                );
                             }
                         }
                         Err(e) => {
@@ -899,7 +949,28 @@ impl Orchestrator {
                     &snap.ui_dsl,
                     pending_vision.as_ref(),
                 );
-                let (plan, usage) = self.qwen4.smart_plan_or_recover(&msgs, hard_recovery).await?;
+                let (plan, usage) = if let Some(ref fm) = self.fast_model {
+                    match fm.smart_plan_or_recover(&msgs, hard_recovery).await {
+                        Ok(ok) => ok,
+                        Err(e) => {
+                            if let Some(ref tx) = self.event_tx {
+                                let _ = tx.send(
+                                    json!({
+                                        "type": "log",
+                                        "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                        "level": "WARN",
+                                        "source": "LFM",
+                                        "message": format!("Tier-2 recovery failed on fast model, falling back to Qwen4: {e}")
+                                    })
+                                    .to_string(),
+                                );
+                            }
+                            self.qwen4.smart_plan_or_recover(&msgs, hard_recovery).await?
+                        }
+                    }
+                } else {
+                    self.qwen4.smart_plan_or_recover(&msgs, hard_recovery).await?
+                };
                 qwen4_smart_steps += 1;
                 let tier = if hard_recovery {
                     TierName::Qwen4Xhigh
