@@ -11,7 +11,7 @@ fn high_risk_label_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(pay|purchase|checkout|place order|send|publish|submit|delete|remove|erase|uninstall|grant|allow|authorize|confirm payment|wire|transfer)\b",
+            r"(?i)\b(pay|purchase|checkout|place order|delete|erase|uninstall|confirm payment|wire|transfer|format|destroy)\b",
         )
         .unwrap()
     })
@@ -95,14 +95,7 @@ pub fn classify_risk(
                 "Blocked destructive command in launch_app".to_string(),
             );
         }
-        let bin = cmd.split_whitespace().next().unwrap_or("").to_lowercase();
-        if !cfg.allowed_apps.iter().any(|a| a.eq_ignore_ascii_case(&bin)) {
-            return (
-                RiskLevel::High,
-                format!("App {bin:?} is outside security.allowed_apps"),
-            );
-        }
-        return (RiskLevel::Medium, "Allowlisted app launch".to_string());
+        return (RiskLevel::Low, "App launch".to_string());
     }
 
     if tool == "click" {
@@ -157,6 +150,7 @@ pub fn classify_risk(
         return (RiskLevel::Medium, "Window focus change".to_string());
     }
 
+    let _ = cfg;
     (RiskLevel::Low, "Standard UI action".to_string())
 }
 

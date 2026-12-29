@@ -56,12 +56,63 @@ struct UiState {
     logs: Arc<Mutex<VecDeque<Value>>>,
     mic_muted: Arc<AtomicBool>,
     active_tts_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    active_ks: Arc<Mutex<Option<Arc<KillSwitch>>>>,
+    active_run_abort: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
 }
 
 async fn cancel_active_speech(state: &UiState) {
     if let Some(flag) = state.active_tts_cancel.lock().await.take() {
         flag.store(true, Ordering::Relaxed);
     }
+}
+
+async fn spawn_managed_run(state: &UiState, req: RunRequest) {
+    cancel_active_speech(state).await;
+    if let Some(prev_abort) = state.active_run_abort.lock().await.take() {
+        prev_abort.abort();
+    }
+    if let Some(prev_ks) = state.active_ks.lock().await.take() {
+        prev_ks.trigger_with_reason("Replaced by new command");
+    }
+    let st = state.clone();
+    let handle = tokio::spawn(async move {
+        run_goal_for_ui(st, req).await;
+    });
+    *state.active_run_abort.lock().await = Some(handle.abort_handle());
+}
+
+/// Immediately kill any active run (< 1 ms): cancels TTS, fires the in-memory KillSwitch
+/// Notify, aborts the running task handle, clears pending confirm prompts, writes the stop
+/// sentinel, and notifies the HUD right away.
+async fn kill_active_run(state: &UiState, reason: &str) {
+    cancel_active_speech(state).await;
+    let _ = KillSwitch::trigger_stop_sentinel(None);
+    if let Some(ks) = state.active_ks.lock().await.take() {
+        ks.trigger_with_reason(reason.to_string());
+    }
+    if let Some(handle) = state.active_run_abort.lock().await.take() {
+        handle.abort();
+    }
+    if let Some(tx) = state.pending_confirm.lock().await.take() {
+        let _ = tx.send((false, true));
+    }
+    let cfg = state.cfg.read().await.clone();
+    if cfg.actuation.resolved_ydotool_socket().exists() {
+        let driver = YdotoolDriver::new(cfg.actuation, Arc::new(KillSwitch::new()));
+        driver.release_all_modifiers().await;
+    }
+    let _ = state.events_tx.send(
+        json!({
+            "type": "run_finished",
+            "status": "Aborted",
+            "summary": reason,
+            "steps": 0,
+            "d1_steps": 0,
+            "qwen4_fast_steps": 0,
+            "qwen4_smart_steps": 0
+        })
+        .to_string(),
+    );
 }
 
 async fn push_log(state: &UiState, level: &str, source: &str, message: impl Into<String>) {
@@ -621,6 +672,8 @@ pub async fn serve_ui(
         logs: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
         mic_muted: Arc::new(AtomicBool::new(false)),
         active_tts_cancel: Arc::new(Mutex::new(None)),
+        active_ks: Arc::new(Mutex::new(None)),
+        active_run_abort: Arc::new(Mutex::new(None)),
     };
 
     // Auto-start ydotoold in the background if its socket isn't up yet.
@@ -686,24 +739,20 @@ pub async fn serve_ui(
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
                     HudCommand::RunGoal { goal, vision } => {
-                        cancel_active_speech(&cmd_state).await;
                         let _ = cmd_state
                             .events_tx
                             .send(json!({"type": "run_started", "goal": goal}).to_string());
-                        let st = cmd_state.clone();
-                        tokio::spawn(async move {
-                            run_goal_for_ui(
-                                st,
-                                RunRequest {
-                                    goal,
-                                    plan_first: false,
-                                    vision,
-                                    voice: true,
-                                    allow_destructive: false,
-                                },
-                            )
-                            .await;
-                        });
+                        spawn_managed_run(
+                            &cmd_state,
+                            RunRequest {
+                                goal,
+                                plan_first: false,
+                                vision,
+                                voice: true,
+                                allow_destructive: false,
+                            },
+                        )
+                        .await;
                     }
                     HudCommand::StopListening => {
                         if let Some(flag) = active_mic_stop.lock().await.take() {
@@ -800,8 +849,8 @@ pub async fn serve_ui(
                                 let _ = st.events_tx.send(
                                     json!({"type": "run_started", "goal": goal}).to_string(),
                                 );
-                                run_goal_for_ui(
-                                    st,
+                                spawn_managed_run(
+                                    &st,
                                     RunRequest {
                                         goal,
                                         plan_first: false,
@@ -820,14 +869,10 @@ pub async fn serve_ui(
                         });
                     }
                     HudCommand::Stop => {
-                        cancel_active_speech(&cmd_state).await;
                         if let Some(flag) = active_mic_stop.lock().await.take() {
                             flag.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
-                        let _ = KillSwitch::trigger_stop_sentinel(None);
-                        if let Some(tx) = cmd_state.pending_confirm.lock().await.take() {
-                            let _ = tx.send((false, true));
-                        }
+                        kill_active_run(&cmd_state, "Stopped by user").await;
                     }
                     HudCommand::OpenConsole => {
                         launch_app_window(&cmd_console_url, 1360, 880, false).await;
@@ -1249,8 +1294,7 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             send_json(&mut stream, "200 OK", &json!({"ok": true, "muted": next})).await?;
         }
         ("POST", "/api/stop") => {
-            cancel_active_speech(&state).await;
-            let _ = KillSwitch::trigger_stop_sentinel(None);
+            kill_active_run(&state, "Stopped by user").await;
             send_json(&mut stream, "200 OK", &json!({"ok": true})).await?;
         }
         ("POST", "/api/shutdown") => {
@@ -1276,11 +1320,7 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
                     return Ok(());
                 }
             };
-            cancel_active_speech(&state).await;
-            let st = state.clone();
-            tokio::spawn(async move {
-                run_goal_for_ui(st, req).await;
-            });
+            spawn_managed_run(&state, req).await;
             send_json(&mut stream, "202 Accepted", &json!({"started": true})).await?;
         }
         _ => {
@@ -1541,7 +1581,7 @@ const APP_ALIASES: &[(&str, &str, &[&str])] = &[
     ("steam", "Steam", &["steam"]),
     ("obs", "OBS Studio", &["obs"]),
     ("calculator", "Calculator", &["kcalc", "gnome-calculator", "qalculate-gtk", "galculator"]),
-    ("settings", "Settings", &["systemsettings", "gnome-control-center"]),
+    ("settings", "Settings", &["systemsettings", "systemsettings5", "gnome-control-center"]),
     ("proton vpn", "Proton VPN", &["protonvpn-app"]),
     ("protonvpn", "Proton VPN", &["protonvpn-app"]),
 ];
@@ -1586,16 +1626,66 @@ fn try_extract_open_app(goal: &str) -> Option<(&'static str, &'static [&'static 
         .map(|(_, display, bins)| (*display, *bins))
 }
 
-/// Spawn the first installed binary from `candidates` detached from Sky Crash.
+/// Returns `true` if `bin` exists as an executable in `PATH`.
+fn bin_in_path(bin: &str) -> bool {
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Spawn the first installed binary from `candidates`, properly detached on KDE/Wayland
+/// (uses `kstart`/`kstart5` on KDE Plasma so KWin lifts focus-stealing prevention, otherwise
+/// spawns in a fresh `setsid` session so the app never dies with Sky Crash).
 fn spawn_first_available(candidates: &[&str]) -> Option<&'static str> {
+    let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("kde");
     for &bin in candidates {
-        if Command::new(bin)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .is_ok()
-        {
+        if !bin_in_path(bin) {
+            continue;
+        }
+        let mut launched = false;
+        if is_kde {
+            for launcher in ["kstart", "kstart5"] {
+                if bin_in_path(launcher)
+                    && Command::new(launcher)
+                        .args(["--", bin])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .is_ok()
+                {
+                    launched = true;
+                    break;
+                }
+            }
+        }
+        if !launched {
+            let mut cmd = Command::new(bin);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+            if cmd.spawn().is_ok() {
+                launched = true;
+            }
+        }
+        if launched {
             return Some(match bin {
                 "kitty" => "kitty",
                 "konsole" => "konsole",
@@ -1737,6 +1827,7 @@ async fn ensure_ydotoold_running(state: &UiState, sock: &std::path::Path) {
 async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let _ = KillSwitch::clear_stop_sentinel(None);
     let ks = Arc::new(KillSwitch::new());
+    *state.active_ks.lock().await = Some(Arc::clone(&ks));
     let cfg = state.cfg.read().await.clone();
     push_log(&state, "INFO", "RUN", format!("Input: \"{}\"", req.goal)).await;
 

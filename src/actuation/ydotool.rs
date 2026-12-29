@@ -370,12 +370,39 @@ impl YdotoolDriver {
         if parts.is_empty() {
             return Err(ActuationError::InvalidArgs("empty launch_app command".to_string()));
         }
-        Command::new(parts[0])
-            .args(&parts[1..])
+        let is_kde = std::env::var("XDG_CURRENT_DESKTOP")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("kde");
+        if is_kde {
+            // Use kstart on KDE Plasma so KWin lifts focus-stealing prevention and shows the window.
+            for launcher in ["kstart", "kstart5"] {
+                if Command::new(launcher)
+                    .arg("--")
+                    .args(&parts)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let mut cmd = Command::new(parts[0]);
+        cmd.args(&parts[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn()
             .map_err(|e| ActuationError::CommandFailed(format!("launch_app failed: {e}")))?;
         Ok(())
     }
