@@ -9,8 +9,8 @@ use crate::models::prompts::{QWEN4_FAST_SYSTEM_PROMPT, QWEN4_SMART_SYSTEM_PROMPT
 use crate::models::qwen4_client::Qwen4Client;
 use crate::orchestrator::history::PromptHistoryBuilder;
 use crate::orchestrator::router::{
-    detect_action_loop, interpret_d1_decision, select_top_candidates, should_plan_upfront,
-    D1RouteDecision,
+    canonical_action_key, detect_action_loop, interpret_d1_decision, select_top_candidates,
+    should_plan_upfront, D1RouteDecision,
 };
 use crate::perception::atspi::AtsPiExtractor;
 use crate::perception::vision::{backproject_normalized_xy, capture_window_vision};
@@ -508,9 +508,21 @@ impl Orchestrator {
                     }
                 }
             } else if unchanged_streak >= self.cfg.orchestrator.stuck_hash_threshold {
+                let why_text = format!(
+                    "Last {unchanged_streak} actions left the UI unchanged; try a different element, shortcut, or scroll."
+                );
+                append_hint(&mut hints, &why_text);
                 escalate_reason = Some("STUCK_STATE_HASH".to_string());
                 attach_vision = true;
             } else if detect_action_loop(&recent_keys, self.cfg.orchestrator.action_loop_window) {
+                let last_key = recent_keys
+                    .last()
+                    .map(|(_, k)| k.as_str())
+                    .unwrap_or("unknown");
+                let why_text = format!(
+                    "Action loop detected on {last_key}; do not repeat the same dead action."
+                );
+                append_hint(&mut hints, &why_text);
                 escalate_reason = Some("ACTION_LOOP".to_string());
                 attach_vision = true;
             } else if let Some(active_sg) = current_active_subgoal(&subgoals) {
@@ -672,14 +684,22 @@ impl Orchestrator {
                                                 .and_then(|v| v.as_str())
                                                 .unwrap_or("Done")
                                                 .to_string();
-                                            return Ok(RunResult {
-                                                status: RunStatus::Done,
-                                                summary: sum,
-                                                steps: step,
-                                                d1_steps,
-                                                qwen4_fast_steps,
-                                                qwen4_smart_steps,
-                                            });
+                                            if done_recheck_allows(goal, &sum) {
+                                                return Ok(RunResult {
+                                                    status: RunStatus::Done,
+                                                    summary: sum,
+                                                    steps: step,
+                                                    d1_steps,
+                                                    qwen4_fast_steps,
+                                                    qwen4_smart_steps,
+                                                });
+                                            }
+                                            append_hint(
+                                                &mut hints,
+                                                "Search results are not completion; open the requested item/page before finishing.",
+                                            );
+                                            escalate_reason = Some("PREMATURE_DONE_RECHECK".to_string());
+                                            attach_vision = true;
                                         }
                                         "fail" => {
                                             let reason = tc
@@ -958,7 +978,10 @@ impl Orchestrator {
             }
             subgoal_steps += 1;
 
-            recent_keys.push((action.tool.clone(), action.args.to_string()));
+            recent_keys.push((
+                action.tool.clone(),
+                canonical_action_key(&action.tool, &action.args.to_string()),
+            ));
             if let Some(ref tx) = self.event_tx {
                 let tps = if usage.latency_ms > 0 && usage.completion_tokens > 0 {
                     (usage.completion_tokens as f64) / (usage.latency_ms as f64 / 1000.0)
@@ -1057,6 +1080,34 @@ impl Orchestrator {
             qwen4_smart_steps,
         })
     }
+}
+
+fn append_hint(hints: &mut String, note: &str) {
+    if hints.contains(note) {
+        return;
+    }
+    if !hints.is_empty() {
+        hints.push(' ');
+    }
+    hints.push_str(note);
+}
+
+fn done_recheck_allows(goal: &str, summary: &str) -> bool {
+    let goal_lower = goal.trim_start().to_lowercase();
+    let is_nav_or_find = ["find", "open", "show me", "go to"]
+        .iter()
+        .any(|prefix| goal_lower.starts_with(prefix));
+    if !is_nav_or_find {
+        return true;
+    }
+    let sum_lower = summary.to_lowercase();
+    if sum_lower.contains("results")
+        && !sum_lower.contains("opened")
+        && !sum_lower.contains("loaded")
+    {
+        return false;
+    }
+    true
 }
 
 fn current_active_subgoal(subgoals: &[Subgoal]) -> Option<&Subgoal> {
@@ -1327,5 +1378,29 @@ mod tests {
         assert_eq!(res.d1_steps, 2);
         assert_eq!(res.qwen4_fast_steps, 0);
         assert_eq!(res.qwen4_smart_steps, 0);
+    }
+
+    #[test]
+    fn done_recheck_rejects_search_results_only_for_find_open_goals() {
+        assert!(!done_recheck_allows(
+            "Find the Rust book",
+            "Search results are shown"
+        ));
+        assert!(!done_recheck_allows(
+            "open the settings page",
+            "Displayed results for settings"
+        ));
+        assert!(done_recheck_allows(
+            "Find the Rust book",
+            "Opened the requested result from search results"
+        ));
+        assert!(done_recheck_allows(
+            "Show me the docs",
+            "Documentation page loaded"
+        ));
+        assert!(done_recheck_allows(
+            "Summarize this email",
+            "Search results summarized"
+        ));
     }
 }

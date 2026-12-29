@@ -16,8 +16,16 @@
     --ok: #22c55e;
     --warn: #d97706;
     --danger: #dc2626;
+    --accent: #a855f7;
+    --accent-soft: rgba(168,85,247,0.14);
+    --accent-border: rgba(168,85,247,0.45);
+    --accent-glow: 0 0 18px rgba(168,85,247,0.22);
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; scrollbar-width: thin; scrollbar-color: #2e2e36 transparent; }
+  *::-webkit-scrollbar { width: 5px; height: 5px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: #2e2e36; border-radius: 3px; }
+  *::-webkit-scrollbar-thumb:hover { background: #474754; }
   html, body {
     width: 100%; height: 100%;
     background: transparent;
@@ -55,8 +63,8 @@
     box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
     transition: border-color 0.15s ease;
   }
-  .pill.state-d1 { border-color: #d4d4d8; }
-  .pill.state-fast { border-color: #a1a1aa; }
+  .pill.state-d1 { border-color: var(--accent-border); box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), var(--accent-glow); }
+  .pill.state-fast { border-color: var(--accent); box-shadow: inset 0 1px 0 rgba(255,255,255,0.08), var(--accent-glow); }
   .pill.state-smart { border-color: var(--warn); }
   .pill.state-listen { border-color: var(--ok); }
   .pill.state-confirm { border-color: var(--danger); }
@@ -94,6 +102,7 @@
   .sub-status {
     font-size: 0.7rem; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
   }
 
   .actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
@@ -102,7 +111,7 @@
     background: linear-gradient(180deg, #1c1c21 0%, #111114 100%);
     color: #d4d4d8;
     display: inline-flex; align-items: center; justify-content: center;
-    cursor: pointer; transition: all 0.12s ease;
+    cursor: pointer; transition: border-color 0.12s ease, opacity 0.12s ease, transform 0.1s ease;
   }
   .icon-btn svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .icon-btn:hover { background: #26262c; color: #fff; border-color: #52525b; }
@@ -122,12 +131,14 @@
 
   .dtabs { display: flex; gap: 6px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
   .dtab {
-    background: transparent; border: 1px solid transparent; color: var(--muted);
+    background: transparent; border: 1px solid transparent; border-bottom: 2px solid transparent;
+    color: var(--muted);
     padding: 5px 10px; border-radius: 6px; font-size: 0.74rem; font-weight: 600;
     text-transform: uppercase; letter-spacing: 0.04em; cursor: pointer;
+    transition: border-color 0.12s ease, opacity 0.12s ease;
   }
   .dtab:hover { color: var(--text); background: #18181b; }
-  .dtab.active { background: #1f1f24; color: #fff; border-color: var(--border-hi); }
+  .dtab.active { background: var(--accent-soft); color: #fff; border-color: var(--accent-border); border-bottom-color: var(--accent); }
 
   .dpanel { display: none; flex: 1; overflow-y: auto; flex-direction: column; gap: 8px; }
   .dpanel.active { display: flex; }
@@ -142,12 +153,28 @@
     background: #0a0a0c; border: 1px solid var(--border); border-radius: 8px;
     padding: 7px 10px; font-size: 0.78rem; display: flex; flex-direction: column; gap: 3px;
   }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
   .badge { font-size: 0.65rem; font-weight: 700; padding: 2px 6px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.04em; border: 1px solid var(--border-hi); }
   .b-d1 { background: #18181b; color: #f4f4f5; }
-  .b-fast { background: #18181b; color: #d4d4d8; }
+  .b-fast { background: var(--accent-soft); color: #e9d5ff; border-color: var(--accent-border); }
   .b-smart { background: #261808; color: #fbbf24; border-color: #78350f; }
   .b-sys { background: #111114; color: var(--muted); }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .t-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.63rem; padding: 1px 5px; border-radius: 4px;
+    background: #131318; border: 1px solid #26262e; color: #d4d4d8;
+  }
+  .t-chip.accent { background: var(--accent-soft); border-color: var(--accent-border); color: #e9d5ff; }
+  .h-row {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 4px 8px; border-radius: 6px; background: #0a0a0c; border: 1px solid var(--border);
+  }
+  .h-lhs { display: inline-flex; align-items: center; gap: 7px; }
+  .h-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--danger); flex-shrink: 0; }
+  .h-dot.ok { background: var(--ok); }
+  #h_list { display: flex; flex-direction: column; gap: 5px; }
 
   .field { display: flex; flex-direction: column; gap: 3px; }
   .field label { font-size: 0.69rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
@@ -250,6 +277,26 @@
 let expanded = false;
 let forceVision = false;
 let loadedCfg = null;
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const banner = document.getElementById('confirmBanner');
+  if (banner && banner.classList.contains('open')) {
+    banner.classList.remove('open');
+    setPillState('', false);
+    return;
+  }
+  if (expanded) toggleDrawer(false);
+});
 
 function setPillState(cls, active) {
   const p = document.getElementById('pill');
@@ -358,13 +405,16 @@ async function saveQuickConfig() {
 async function pingHealth() {
   const d = await (await fetch('/api/health')).json();
   document.getElementById('h_summary').textContent = `${d.total_ms}ms`;
-  document.getElementById('h_list').innerHTML = [
-    `d1-omni (:8030) : ${d.d1_omni ? 'ONLINE ('+d.d1_ms+'ms)' : 'OFFLINE'}`,
-    `Qwen4   (:8002) : ${d.qwen4 ? 'ONLINE ('+d.qwen4_ms+'ms)' : 'OFFLINE'}`,
-    `ASR     (:8010) : ${d.asr ? 'ONLINE ('+d.asr_ms+'ms)' : 'OFFLINE'}`,
-    `TTS     (:8020) : ${d.tts ? 'ONLINE ('+d.tts_ms+'ms)' : 'OFFLINE'}`,
-    `ydotoold socket : ${d.ydotoold ? 'READY' : 'MISSING'}`
-  ].join('<br/>');
+  const rows = [
+    ['d1-omni (:8030)', !!d.d1_omni, d.d1_omni ? `${d.d1_ms}ms` : 'OFFLINE'],
+    ['Qwen4   (:8002)', !!d.qwen4, d.qwen4 ? `${d.qwen4_ms}ms` : 'OFFLINE'],
+    ['ASR     (:8010)', !!d.asr, d.asr ? `${d.asr_ms}ms` : 'OFFLINE'],
+    ['TTS     (:8020)', !!d.tts, d.tts ? `${d.tts_ms}ms` : 'OFFLINE'],
+    ['ydotoold socket', !!d.ydotoold, d.ydotoold ? 'READY' : 'MISSING']
+  ];
+  document.getElementById('h_list').innerHTML = rows.map(([label, ok, val]) =>
+    `<div class="h-row"><span class="h-lhs"><span class="h-dot${ok ? ' ok' : ''}"></span><span>${esc(label)}</span></span><span style="color:${ok ? '#e4e4e7' : '#fca5a5'}">${esc(val)}</span></div>`
+  ).join('');
 }
 
 async function runSelfUpdate() {
@@ -381,14 +431,27 @@ async function runSelfUpdate() {
   }
 }
 
-function addStep(tier, title, body) {
+function addStep(tier, title, body, stepData) {
   const tl = document.getElementById('timeline');
   if (tl.children.length === 1 && tl.children[0].classList.contains('sub-status')) tl.innerHTML = '';
   const cls = tier === 'd1_omni' ? 'b-d1' : tier === 'qwen4_fast' ? 'b-fast' : tier.startsWith('qwen4') ? 'b-smart' : 'b-sys';
+  const chips = [];
+  if (stepData) {
+    const tps = Number(stepData.tok_per_s) || 0;
+    const vis = Number(stepData.vision_ms) || 0;
+    const ocr = Number(stepData.ocr_ms) || 0;
+    const settle = Number(stepData.settle_ms) || 0;
+    if (tps > 0) chips.push(`<span class="t-chip accent">${esc(tps.toFixed(1))} tok/s</span>`);
+    if (vis > 0) chips.push(`<span class="t-chip">vis ${esc(vis)}ms</span>`);
+    if (ocr > 0) chips.push(`<span class="t-chip">ocr ${esc(ocr)}ms</span>`);
+    if (settle > 0) chips.push(`<span class="t-chip">settle ${esc(settle)}ms</span>`);
+  }
+  const chipHtml = chips.length ? `<div class="chip-row">${chips.join('')}</div>` : '';
   const div = document.createElement('div');
   div.className = 'step';
-  div.innerHTML = `<div><span class="badge ${cls}">${title}</span></div><div class="mono">${body}</div>`;
+  div.innerHTML = `<div><span class="badge ${cls}">${esc(title)}</span></div><div class="mono">${esc(body)}</div>${chipHtml}`;
   tl.prepend(div);
+  while (tl.children.length > 100) tl.removeChild(tl.lastElementChild);
 }
 
 const ev = new EventSource('/api/events');
@@ -398,8 +461,15 @@ ev.onmessage = (msg) => {
     if (d.type === 'step') {
       const st = d.tier === 'd1_omni' ? 'state-d1' : d.tier === 'qwen4_fast' ? 'state-fast' : 'state-smart';
       setPillState(st, true);
-      document.getElementById('subStatus').textContent = `STEP ${d.step} [${d.tier.toUpperCase()}] ${d.action_summary} (${d.infer_ms}ms)`;
-      addStep(d.tier, `Step ${d.step} · ${d.tier}`, `${d.action_summary} -> ${d.result} (${d.diff_summary})`);
+      const parts = [];
+      if (d.infer_ms > 0) parts.push(`${d.infer_ms}ms`);
+      if (d.tok_per_s > 0) parts.push(`${Number(d.tok_per_s).toFixed(1)}t/s`);
+      if (d.vision_ms > 0) parts.push(`v${d.vision_ms}`);
+      if (d.ocr_ms > 0) parts.push(`o${d.ocr_ms}`);
+      if (d.settle_ms > 0) parts.push(`s${d.settle_ms}`);
+      const suffix = parts.length ? ` (${parts.join(' · ')})` : '';
+      document.getElementById('subStatus').textContent = `STEP ${d.step} [${d.tier.toUpperCase()}] ${d.action_summary}${suffix}`;
+      addStep(d.tier, `Step ${d.step} · ${d.tier}`, `${d.action_summary} -> ${d.result} (${d.diff_summary})`, d);
     } else if (d.type === 'run_finished') {
       setPillState('', false);
       document.getElementById('subStatus').textContent = `${d.status.toUpperCase()}: ${d.summary}`;

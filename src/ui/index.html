@@ -16,8 +16,16 @@
     --ok: #22c55e;
     --warn: #d97706;
     --danger: #dc2626;
+    --accent: #a855f7;
+    --accent-soft: rgba(168,85,247,0.14);
+    --accent-border: rgba(168,85,247,0.45);
+    --accent-glow: 0 0 18px rgba(168,85,247,0.22);
   }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; scrollbar-width: thin; scrollbar-color: #2e2e36 transparent; }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: #2e2e36; border-radius: 3px; }
+  *::-webkit-scrollbar-thumb:hover { background: #474754; }
   body {
     font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
     background-color: var(--bg);
@@ -38,17 +46,18 @@
     display: flex; flex-direction: column; padding: 16px 12px; gap: 14px;
   }
   .brand { display: flex; align-items: center; gap: 9px; padding: 6px 8px; font-weight: 800; font-size: 0.96rem; letter-spacing: 0.06em; text-transform: uppercase; }
-  .brand-mark { width: 8px; height: 18px; border-radius: 2px; background: #e4e4e7; }
+  .brand-mark { width: 8px; height: 18px; border-radius: 2px; background: var(--accent); box-shadow: 0 0 10px rgba(168,85,247,0.45); }
 
   nav { display: flex; flex-direction: column; gap: 3px; }
   .nav-btn {
     text-align: left; background: transparent; border: 1px solid transparent;
     color: var(--muted); padding: 9px 11px; border-radius: 7px; font-weight: 600; font-size: 0.84rem; cursor: pointer;
     display: flex; align-items: center; gap: 9px;
+    transition: border-color 0.14s ease, color 0.14s ease, background-color 0.14s ease;
   }
   .nav-btn svg { width: 15px; height: 15px; stroke: currentColor; fill: none; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
   .nav-btn:hover { background: #141418; color: var(--text); }
-  .nav-btn.active { background: #1c1c21; color: #fff; border-color: var(--border-hi); }
+  .nav-btn.active { background: var(--accent-soft); color: #fff; border-color: var(--accent-border); box-shadow: var(--accent-glow); }
 
   .side-health { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
   .pill {
@@ -88,18 +97,22 @@
     border-radius: 7px; padding: 9px 11px; font-size: 0.86rem; outline: none; width: 100%;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
-  input:focus, select:focus, textarea:focus { border-color: #71717a; }
+  input:focus, select:focus, textarea:focus { border-color: var(--accent-border); box-shadow: 0 0 0 2px var(--accent-soft); }
 
   button {
     border: 1px solid var(--border-hi); border-radius: 7px; padding: 8px 13px;
     font-weight: 600; font-size: 0.82rem; cursor: pointer;
     background: linear-gradient(180deg, #1d1d22 0%, #121215 100%); color: var(--text);
-    transition: all 0.12s ease;
+    transition: border-color 0.12s ease, opacity 0.12s ease, transform 0.1s ease;
   }
   button:hover { background: #27272d; border-color: #52525b; }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
-  .btn-primary { background: #f4f4f5; border-color: #f4f4f5; color: #09090b; }
-  .btn-primary:hover { background: #d4d4d8; border-color: #d4d4d8; }
+  .btn-primary {
+    background: linear-gradient(180deg, #a855f7 0%, #9333ea 100%);
+    border-color: var(--accent-border); color: #fff;
+    box-shadow: var(--accent-glow);
+  }
+  .btn-primary:hover { background: linear-gradient(180deg, #b46df9 0%, #a855f7 100%); border-color: #c084fc; }
   .btn-stop { background: #7f1d1d; border-color: #dc2626; color: #fff; }
   .btn-stop:hover { background: #dc2626; }
   .btn-sm { padding: 5px 10px; font-size: 0.75rem; }
@@ -108,26 +121,106 @@
   .field { display: flex; flex-direction: column; gap: 5px; }
   .field label { font-size: 0.72rem; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
 
-  .kpi { background: #0c0c0f; border: 1px solid var(--border); border-radius: 9px; padding: 12px 14px; }
+  .toggle-pill {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 10px 5px 7px; border-radius: 999px;
+    background: #09090c; border: 1px solid var(--border);
+    font-size: 0.74rem; color: var(--muted); cursor: pointer; user-select: none;
+    transition: border-color 0.12s ease, color 0.12s ease;
+  }
+  .toggle-pill:hover { border-color: var(--border-hi); color: var(--text); }
+  .toggle-pill:has(input:checked) {
+    background: var(--accent-soft); border-color: var(--accent-border); color: #f3e8ff;
+  }
+  .toggle-pill input[type="checkbox"] {
+    appearance: none; -webkit-appearance: none;
+    width: 24px; height: 14px; border-radius: 999px;
+    background: #1c1c21; border: 1px solid #3f3f46;
+    position: relative; cursor: pointer; flex-shrink: 0;
+    transition: border-color 0.12s ease, background-color 0.12s ease;
+  }
+  .toggle-pill input[type="checkbox"]::after {
+    content: ''; position: absolute; top: 2px; left: 2px;
+    width: 8px; height: 8px; border-radius: 50%; background: #71717a;
+    transition: transform 0.12s ease, background-color 0.12s ease;
+  }
+  .toggle-pill input[type="checkbox"]:checked {
+    background: rgba(168,85,247,0.35); border-color: var(--accent);
+  }
+  .toggle-pill input[type="checkbox"]:checked::after {
+    transform: translateX(10px); background: #fff;
+  }
+
+  .run-status { display: inline-flex; align-items: center; gap: 6px; }
+  .run-status.running { color: #d8b4fe; }
+  .run-status.running::before {
+    content: ''; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--accent);
+    animation: status-pulse 1.15s infinite ease-in-out;
+  }
+  @keyframes status-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.75); }
+  }
+
+  .kpi {
+    background: #0c0c0f; border: 1px solid var(--border); border-top: 2px solid var(--accent-border);
+    border-radius: 9px; padding: 12px 14px;
+  }
   .kpi .k-label { font-size: 0.7rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
-  .kpi .k-val { font-size: 1.45rem; font-weight: 800; margin-top: 4px; color: #f4f4f5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .kpi .k-val { font-size: 1.45rem; font-weight: 800; margin-top: 4px; color: #f4f4f5; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
 
   .preset {
     background: #0a0a0c; border: 1px solid var(--border); border-radius: 8px;
     padding: 10px 12px; cursor: pointer; text-align: left;
   }
-  .preset:hover { border-color: #71717a; background: #141418; }
+  .preset:hover { border-color: var(--accent-border); background: #141418; }
   .preset .p-title { font-weight: 700; font-size: 0.84rem; color: var(--text); }
   .preset .p-sub { font-size: 0.74rem; color: var(--muted); margin-top: 2px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 
   .timeline { display: flex; flex-direction: column; gap: 8px; max-height: 390px; overflow-y: auto; }
-  .step-item { background: #0a0a0c; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 5px; }
+  .step-item { background: #0a0a0c; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
   .badge { font-size: 0.67rem; font-weight: 700; padding: 2px 7px; border-radius: 4px; text-transform: uppercase; border: 1px solid var(--border-hi); }
   .b-d1 { background: #18181b; color: #f4f4f5; }
-  .b-fast { background: #18181b; color: #d4d4d8; }
+  .b-fast { background: rgba(168,85,247,0.12); color: #e9d5ff; border-color: var(--accent-border); }
   .b-smart { background: #261808; color: #fbbf24; border-color: #78350f; }
   .b-sys { background: #111114; color: var(--muted); }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; }
+  .chip-row { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+  .t-chip {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+    font-size: 0.66rem; padding: 1px 6px; border-radius: 4px;
+    background: #131318; border: 1px solid #26262e; color: #d4d4d8;
+  }
+  .t-chip.accent { background: var(--accent-soft); border-color: var(--accent-border); color: #e9d5ff; }
+  .t-chip.ok { background: rgba(34,197,94,0.1); border-color: rgba(34,197,94,0.35); color: #86efac; }
+  .lat-bar {
+    display: flex; width: 100%; height: 3px; border-radius: 2px;
+    overflow: hidden; background: #18181c; gap: 1px;
+  }
+  .lat-seg { height: 100%; min-width: 2px; }
+  .lat-infer { background: #a855f7; }
+  .lat-vis { background: #38bdf8; }
+  .lat-ocr { background: #22d3ee; }
+  .lat-act { background: #22c55e; }
+  .lat-settle { background: #71717a; }
+
+  .filter-group { display: inline-flex; gap: 4px; }
+  .filter-pill {
+    padding: 3px 8px; font-size: 0.68rem; font-weight: 700; border-radius: 5px;
+    background: #0c0c0f; border: 1px solid var(--border); color: var(--muted);
+    cursor: pointer; text-transform: uppercase; letter-spacing: 0.04em;
+    transition: border-color 0.12s ease, color 0.12s ease;
+  }
+  .filter-pill:hover { color: var(--text); border-color: var(--border-hi); }
+  .filter-pill.active { background: var(--accent-soft); border-color: var(--accent-border); color: #e9d5ff; }
+  .log-line { display: block; padding: 0 3px; border-radius: 2px; }
+  .log-perf { color: #d8b4fe; background: rgba(168,85,247,0.08); }
+  .log-warn { color: #fcd34d; }
+  .log-err { color: #fca5a5; background: rgba(220,38,38,0.08); }
+
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; font-variant-numeric: tabular-nums; }
+  .pill .mono { font-variant-numeric: tabular-nums; }
   .muted { color: var(--muted); font-size: 0.77rem; }
 
   pre.dsl { background: #070709; border: 1px solid var(--border); border-radius: 8px; padding: 10px; max-height: 300px; overflow: auto; font-size: 0.76rem; white-space: pre-wrap; color: #d4d4d8; }
@@ -183,7 +276,7 @@
   <div class="topbar">
     <div id="topTitle" style="font-weight:700; font-size:0.9rem; text-transform:uppercase; letter-spacing:0.06em;">Console</div>
     <div class="row">
-      <span id="runStatus" class="muted mono">IDLE</span>
+      <span id="runStatus" class="muted mono run-status">IDLE</span>
       <button class="btn-sm" id="muteBtn" onclick="toggleMute()">Mute Mic</button>
       <button class="btn-sm" id="updateBtn" onclick="runSelfUpdate()">Check / Update</button>
       <button class="btn-sm" onclick="window.open('/hud', '_blank')">Open Floating HUD</button>
@@ -199,11 +292,11 @@
           <button id="micBtn" onclick="listenVoice()">Mic (ASR)</button>
           <button class="btn-primary" id="runBtn" onclick="startRun()">Run</button>
         </div>
-        <div class="row muted">
-          <label><input type="checkbox" id="optPlanFirst" /> Plan First (Qwen4 Tier 2)</label>
-          <label><input type="checkbox" id="optVision" /> Force Vision</label>
-          <label><input type="checkbox" id="optVoice" /> Voice Output (Pokka TTS)</label>
-          <label><input type="checkbox" id="optDestructive" /> Allow Destructive</label>
+        <div class="row">
+          <label class="toggle-pill"><input type="checkbox" id="optPlanFirst" />Plan First (Qwen4 Tier 2)</label>
+          <label class="toggle-pill"><input type="checkbox" id="optVision" />Force Vision</label>
+          <label class="toggle-pill"><input type="checkbox" id="optVoice" />Voice Output (Pokka TTS)</label>
+          <label class="toggle-pill"><input type="checkbox" id="optDestructive" />Allow Destructive</label>
         </div>
       </div>
 
@@ -238,6 +331,11 @@
         <div class="card-title">
           <span>Live Output &amp; Error Console</span>
           <div class="row">
+            <div class="filter-group" id="logFilters">
+              <button class="filter-pill active" onclick="setLogFilter('ALL', this)">ALL</button>
+              <button class="filter-pill" onclick="setLogFilter('PERF', this)">PERF</button>
+              <button class="filter-pill" onclick="setLogFilter('WARN_ERR', this)">WARN/ERR</button>
+            </div>
             <button class="btn-sm" onclick="copyDebugLogs()">Copy</button>
             <button class="btn-sm" onclick="clearDebugLogs()">Clear</button>
           </div>
@@ -392,6 +490,26 @@
 <script>
 let d1Count = 0, fastCount = 0, smartCount = 0, totalPrompt = 0, totalCached = 0;
 let loadedConfig = null;
+let debugEntries = [];
+let debugFilter = 'ALL';
+const MAX_TIMELINE_ITEMS = 120;
+const MAX_DEBUG_LINES = 400;
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function setRunStatus(text) {
+  const el = document.getElementById('runStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.classList.toggle('running', text === 'RUNNING');
+}
 
 function switchTab(id, btn) {
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -499,7 +617,7 @@ async function runSelfUpdate() {
   } catch (e) {
     addEventCard('sys', 'UPDATE ERR', String(e), '');
   } finally {
-    btn.disabled = false; btn.textContent = 'Update App';
+    btn.disabled = false; btn.textContent = 'Check / Update';
   }
 }
 
@@ -513,7 +631,7 @@ async function dumpUI() {
   tb.innerHTML = '';
   for (const el of (d.elements || [])) {
     const tr = document.createElement('tr');
-    tr.innerHTML = `<td class="mono">${el.id}</td><td><span class="badge b-d1">${el.role}</span></td><td>${el.label}</td><td class="mono">@${el.cx},${el.cy}</td><td class="muted">${(el.flags||[]).join(',')}</td>`;
+    tr.innerHTML = `<td class="mono">${esc(el.id)}</td><td><span class="badge b-d1">${esc(el.role)}</span></td><td>${esc(el.label)}</td><td class="mono">@${esc(el.cx)},${esc(el.cy)}</td><td class="muted">${esc((el.flags||[]).join(','))}</td>`;
     tb.appendChild(tr);
   }
 }
@@ -521,15 +639,15 @@ async function dumpUI() {
 async function captureVision() {
   document.getElementById('visionBox').innerHTML = '<span class="muted mono">Capturing...</span>';
   const d = await (await fetch('/api/vision-capture', { method: 'POST' })).json();
-  if (!d.ok) { document.getElementById('visionBox').innerHTML = `<span class="muted mono">Error: ${d.error}</span>`; return; }
-  document.getElementById('visionBox').innerHTML = `<img src="${d.data_uri}" style="max-width:100%; max-height:300px; display:block;" title="${d.scaled_width}x${d.scaled_height} (${d.capture_ms}ms)" />`;
+  if (!d.ok) { document.getElementById('visionBox').innerHTML = `<span class="muted mono">Error: ${esc(d.error)}</span>`; return; }
+  document.getElementById('visionBox').innerHTML = `<img src="${esc(d.data_uri)}" style="max-width:100%; max-height:300px; display:block;" title="${esc(d.scaled_width)}x${esc(d.scaled_height)} (${esc(d.capture_ms)}ms)" />`;
 }
 
 async function startRun() {
   const goal = document.getElementById('goalInput').value.trim();
   if (!goal) return;
   document.getElementById('runBtn').disabled = true;
-  document.getElementById('runStatus').textContent = 'RUNNING';
+  setRunStatus('RUNNING');
   addEventCard('sys', 'RUN START', goal, '');
   await fetch('/api/run', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -545,7 +663,7 @@ async function startRun() {
 
 async function triggerStop() {
   await fetch('/api/stop', { method: 'POST' });
-  document.getElementById('runStatus').textContent = 'STOPPED';
+  setRunStatus('STOPPED');
   addEventCard('sys', 'KILL-SWITCH', 'Emergency stop sentinel triggered.', '');
 }
 
@@ -621,7 +739,7 @@ async function loadRuns() {
   for (const r of d.runs) {
     const div = document.createElement('div');
     div.className = 'step-item';
-    div.innerHTML = `<div class="row" style="justify-content:space-between;"><span class="mono" style="font-weight:700;">${r.run_id}</span><span class="badge b-d1">${r.steps} steps</span></div>`;
+    div.innerHTML = `<div class="row" style="justify-content:space-between;"><span class="mono" style="font-weight:700;">${esc(r.run_id)}</span><span class="badge b-d1">${esc(r.steps)} steps</span></div>`;
     box.appendChild(div);
   }
 }
@@ -645,14 +763,53 @@ function updateKpis() {
   document.getElementById('kpiCache').textContent = pct + '%';
 }
 
-function addEventCard(kind, badgeText, mainText, metaText) {
+function buildTimingMarkup(step) {
+  if (!step) return '';
+  const infer = Number(step.infer_ms) || 0;
+  const vis = Number(step.vision_ms) || 0;
+  const ocr = Number(step.ocr_ms) || 0;
+  const act = Number(step.act_ms) || 0;
+  const settle = Number(step.settle_ms) || 0;
+  const tps = Number(step.tok_per_s) || 0;
+  const pTok = Number(step.prompt_tokens) || 0;
+  const cTok = Number(step.cached_tokens) || 0;
+  const chips = [];
+  if (infer > 0) chips.push(`<span class="t-chip accent">infer ${infer}ms</span>`);
+  if (tps > 0) chips.push(`<span class="t-chip">${tps.toFixed(1)} tok/s</span>`);
+  if (vis > 0) chips.push(`<span class="t-chip">vis ${vis}ms</span>`);
+  if (ocr > 0) chips.push(`<span class="t-chip">ocr ${ocr}ms</span>`);
+  if (act > 0) chips.push(`<span class="t-chip ok">act ${act}ms</span>`);
+  if (settle > 0) chips.push(`<span class="t-chip">settle ${settle}ms</span>`);
+  if (pTok > 0) chips.push(`<span class="t-chip">cache ${Math.round((cTok / pTok) * 100)}%</span>`);
+  const total = infer + vis + ocr + act + settle;
+  let bar = '';
+  if (total > 0) {
+    const segs = [
+      ['lat-infer', infer, 'infer'],
+      ['lat-vis', vis, 'vision'],
+      ['lat-ocr', ocr, 'ocr'],
+      ['lat-act', act, 'act'],
+      ['lat-settle', settle, 'settle']
+    ].filter(([, v]) => v > 0)
+     .map(([c, v, name]) => `<span class="lat-seg ${c}" style="width:${((v / total) * 100).toFixed(1)}%" title="${name}: ${v}ms"></span>`)
+     .join('');
+    bar = `<div class="lat-bar">${segs}</div>`;
+  }
+  return (chips.length ? `<div class="chip-row">${chips.join('')}</div>` : '') + bar;
+}
+
+function addEventCard(kind, badgeText, mainText, metaText, stepData) {
   const tl = document.getElementById('timeline');
   if (tl.children.length === 1 && tl.children[0].classList.contains('muted')) tl.innerHTML = '';
   const cls = kind === 'd1' ? 'b-d1' : kind === 'fast' ? 'b-fast' : kind === 'smart' ? 'b-smart' : 'b-sys';
   const div = document.createElement('div');
   div.className = 'step-item';
-  div.innerHTML = `<div class="row" style="justify-content:space-between;"><span class="badge ${cls}">${badgeText}</span><span class="muted mono">${metaText}</span></div><div class="mono">${mainText}</div>`;
+  div.innerHTML =
+    `<div class="row" style="justify-content:space-between;"><span class="badge ${cls}">${esc(badgeText)}</span><span class="muted mono">${esc(metaText)}</span></div>` +
+    `<div class="mono">${esc(mainText)}</div>` +
+    buildTimingMarkup(stepData);
   tl.prepend(div);
+  while (tl.children.length > MAX_TIMELINE_ITEMS) tl.removeChild(tl.lastElementChild);
 }
 
 const ev = new EventSource('/api/events');
@@ -667,10 +824,10 @@ ev.onmessage = (msg) => {
       totalPrompt += (data.prompt_tokens || 0);
       totalCached += (data.cached_tokens || 0);
       updateKpis();
-      addEventCard(kind, `Step ${data.step} · ${data.tier}`, `${data.action_summary} -> ${data.result}`, `${data.diff_summary} · infer ${data.infer_ms}ms · act ${data.act_ms}ms`);
+      addEventCard(kind, `Step ${data.step} · ${data.tier}`, `${data.action_summary} -> ${data.result}`, `${data.diff_summary}`, data);
     } else if (data.type === 'run_finished') {
       document.getElementById('runBtn').disabled = false;
-      document.getElementById('runStatus').textContent = data.status.toUpperCase();
+      setRunStatus(data.status.toUpperCase());
       addEventCard('sys', `FINISHED (${data.status})`, data.summary, `d1=${data.d1_steps} fast=${data.qwen4_fast_steps} smart=${data.qwen4_smart_steps}`);
     } else if (data.type === 'confirm_request') {
       document.getElementById('confirmAction').textContent = data.action_summary;
@@ -702,12 +859,58 @@ async function toggleMute() {
   if (d.ok) renderMuteButton(!!d.muted);
 }
 
-function appendDebugLog(entry) {
+function setLogFilter(mode, btn) {
+  debugFilter = mode;
+  document.querySelectorAll('#logFilters .filter-pill').forEach(b => b.classList.remove('active'));
+  if (btn) btn.classList.add('active');
+  renderDebugLogs();
+}
+
+function logMatchesFilter(entry) {
+  if (debugFilter === 'PERF') return entry.source === 'PERF';
+  if (debugFilter === 'WARN_ERR') return entry.level === 'WARN' || entry.level === 'ERR' || entry.level === 'ERROR';
+  return true;
+}
+
+function formatLogLineHtml(entry) {
+  const cls = entry.source === 'PERF'
+    ? 'log-perf'
+    : (entry.level === 'ERR' || entry.level === 'ERROR')
+      ? 'log-err'
+      : entry.level === 'WARN'
+        ? 'log-warn'
+        : '';
+  const text = `[${entry.ts || '--:--:--'}] [${entry.level || 'INFO'}] [${entry.source || 'SYS'}] ${entry.message || ''}`;
+  return `<span class="log-line ${cls}">${esc(text)}</span>\n`;
+}
+
+function renderDebugLogs() {
   const pre = document.getElementById('debugConsole');
   if (!pre) return;
-  if (pre.textContent === 'Waiting for system output...') pre.textContent = '';
-  const line = `[${entry.ts || '--:--:--'}] [${entry.level || 'INFO'}] [${entry.source || 'SYS'}] ${entry.message || ''}\n`;
-  pre.textContent += line;
+  const visible = debugEntries.filter(logMatchesFilter);
+  if (!visible.length) {
+    pre.textContent = debugEntries.length ? 'No lines match current filter.' : 'Waiting for system output...';
+    return;
+  }
+  pre.innerHTML = visible.map(formatLogLineHtml).join('');
+  pre.scrollTop = pre.scrollHeight;
+}
+
+function appendDebugLog(entry) {
+  debugEntries.push(entry);
+  if (debugEntries.length > MAX_DEBUG_LINES) {
+    debugEntries = debugEntries.slice(debugEntries.length - MAX_DEBUG_LINES);
+  }
+  const pre = document.getElementById('debugConsole');
+  if (!pre || !logMatchesFilter(entry)) return;
+  if (pre.textContent === 'Waiting for system output...' || pre.textContent === 'No lines match current filter.') {
+    pre.innerHTML = '';
+  }
+  if (pre.childElementCount >= MAX_DEBUG_LINES) {
+    renderDebugLogs();
+    return;
+  }
+  pre.insertAdjacentHTML('beforeend', formatLogLineHtml(entry));
   pre.scrollTop = pre.scrollHeight;
 }
 
@@ -715,16 +918,14 @@ async function loadDebugLogs() {
   try {
     const d = await (await fetch('/api/logs')).json();
     renderMuteButton(!!d.muted);
-    const pre = document.getElementById('debugConsole');
-    if (d.logs && d.logs.length) {
-      pre.textContent = '';
-      for (const entry of d.logs) appendDebugLog(entry);
-    }
+    debugEntries = (d.logs || []).slice(-MAX_DEBUG_LINES);
+    renderDebugLogs();
   } catch (e) { console.error(e); }
 }
 
 async function clearDebugLogs() {
   await fetch('/api/logs/clear', { method: 'POST' });
+  debugEntries = [];
   document.getElementById('debugConsole').textContent = '';
 }
 

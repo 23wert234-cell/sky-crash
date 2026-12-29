@@ -3,8 +3,26 @@
 use crate::config::PerceptionConfig;
 use crate::types::{ContextItem, UIElement, UISnapshot, WindowInfo};
 use sha2::{Digest, Sha256};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use tokio::time::timeout;
+use zbus::zvariant::Value;
 use zbus::Connection;
+
+/// Per-call AT-SPI2 D-Bus timeout so a single hung app never stalls snapshot capture.
+const CALL_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Short best-effort timeout for enabling `org.a11y.Status.IsEnabled`.
+const A11Y_ENABLE_TIMEOUT: Duration = Duration::from_millis(500);
+
+// AT-SPI2 numeric role and state constants.
+const ROLE_PASSWORD_TEXT: u32 = 40;
+const STATE_ACTIVE: u32 = 1;
+const STATE_CHECKED: u32 = 4;
+const STATE_DEFUNCT: u32 = 6;
+const STATE_EDITABLE: u32 = 9;
+const STATE_FOCUSED: u32 = 11;
+const STATE_SELECTED: u32 = 23;
+const STATE_SENSITIVE: u32 = 24;
+const STATE_SHOWING: u32 = 25;
 
 /// Resolve Wayland AT-SPI2 coordinate space (`desktop_global` vs `window_local` vs `rebased`) + HiDPI scale divisor.
 pub fn resolve_coordinate_transform(
@@ -90,7 +108,8 @@ pub fn format_ui_dsl(
     let mut elem_lines = Vec::with_capacity(elements.len());
     for el in elements {
         let label = escape_dsl_text(&el.label, 80);
-        let is_password = el.role == "password" || el.flags.iter().any(|f| f == "password");
+        let is_password = el.role.eq_ignore_ascii_case("password")
+            || el.flags.iter().any(|f| f.eq_ignore_ascii_case("password"));
         let val_part = if is_password {
             "|val=\"***\"".to_string()
         } else if let Some(ref val) = el.value {
@@ -172,7 +191,7 @@ pub fn interactive_role_tag(role_id: u32) -> Option<&'static str> {
         11 => Some("select"),    // COMBO_BOX
         61 => Some("input"),     // TEXT
         78 => Some("input"),     // ENTRY
-        40 => Some("password"),  // PASSWORD_TEXT
+        40 => Some("password"),  // ROLE_PASSWORD_TEXT
         54 => Some("spin"),      // SPIN_BUTTON
         51 => Some("slider"),    // SLIDER
         88 => Some("link"),      // LINK
@@ -228,76 +247,160 @@ impl AtsPiExtractor {
         }
     }
 
+    fn remaining_budget(&self, started: Instant) -> Duration {
+        let elapsed = started.elapsed();
+        let deadline = Duration::from_millis(self.cfg.extraction_deadline_ms);
+        deadline.saturating_sub(elapsed)
+    }
+
+    fn call_timeout(&self, started: Instant) -> Duration {
+        self.remaining_budget(started).min(CALL_TIMEOUT)
+    }
+
     async fn try_capture_a11y(
         &self,
         window: &WindowInfo,
         snapshot_id: &str,
         started: Instant,
     ) -> anyhow::Result<UISnapshot> {
-        let session = Connection::session().await?;
-        let bus_proxy = zbus::Proxy::new(
-            &session,
-            "org.a11y.Bus",
-            "/org/a11y/bus",
-            "org.a11y.Bus",
-        )
-        .await?;
-        let a11y_addr: String = bus_proxy.call("GetAddress", &()).await?;
-        let a11y_conn = zbus::connection::Builder::address(a11y_addr.as_str())?
-            .build()
-            .await?;
+        let session = timeout(self.call_timeout(started), Connection::session())
+            .await
+            .map_err(|_| anyhow::anyhow!("session bus connect timed out"))??;
 
-        let root_proxy = zbus::Proxy::new(
-            &a11y_conn,
-            "org.a11y.atspi.Registry",
-            "/org/a11y/atspi/accessible/root",
-            "org.a11y.atspi.Accessible",
-        )
-        .await?;
+        // Best-effort: enable org.a11y.Status.IsEnabled so Qt/KDE and GTK4 apps expose full trees.
+        let enable_timeout = self.remaining_budget(started).min(A11Y_ENABLE_TIMEOUT);
+        if !enable_timeout.is_zero() {
+            let _ = timeout(
+                enable_timeout,
+                session.call_method(
+                    Some("org.a11y.Bus"),
+                    "/org/a11y/bus",
+                    Some("org.freedesktop.DBus.Properties"),
+                    "Set",
+                    &("org.a11y.Status", "IsEnabled", Value::from(true)),
+                ),
+            )
+            .await;
+        }
 
-        let apps: Vec<(String, zbus::zvariant::OwnedObjectPath)> =
-            root_proxy.call("GetChildren", &()).await?;
+        let bus_proxy = timeout(
+            self.call_timeout(started),
+            zbus::Proxy::new(&session, "org.a11y.Bus", "/org/a11y/bus", "org.a11y.Bus"),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("org.a11y.Bus proxy timed out"))??;
+        let a11y_addr: String = timeout(
+            self.call_timeout(started),
+            bus_proxy.call("GetAddress", &()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("org.a11y.Bus.GetAddress timed out"))??;
+        let a11y_conn = timeout(
+            self.call_timeout(started),
+            zbus::connection::Builder::address(a11y_addr.as_str())?
+                .method_timeout(CALL_TIMEOUT)
+                .build(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("a11y bus connect timed out"))??;
+
+        let root_proxy = timeout(
+            self.call_timeout(started),
+            zbus::Proxy::new(
+                &a11y_conn,
+                "org.a11y.atspi.Registry",
+                "/org/a11y/atspi/accessible/root",
+                "org.a11y.atspi.Accessible",
+            ),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("atspi root proxy timed out"))??;
+
+        let apps: Vec<(String, zbus::zvariant::OwnedObjectPath)> = timeout(
+            self.call_timeout(started),
+            root_proxy.call("GetChildren", &()),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("atspi root GetChildren timed out"))??;
 
         // Locate active window matching app_class / title / STATE_ACTIVE
         let mut target_window: Option<(String, String)> = None;
         for (bus_name, app_path) in apps {
-            if started.elapsed().as_millis() as u64 >= self.cfg.extraction_deadline_ms {
+            if self.remaining_budget(started).is_zero() {
                 break;
             }
-            let Ok(app_proxy) = zbus::Proxy::new(
-                &a11y_conn,
-                bus_name.as_str(),
-                app_path.as_str(),
-                "org.a11y.atspi.Accessible",
+            let Ok(Ok(app_proxy)) = timeout(
+                self.call_timeout(started),
+                zbus::Proxy::new(
+                    &a11y_conn,
+                    bus_name.as_str(),
+                    app_path.as_str(),
+                    "org.a11y.atspi.Accessible",
+                ),
             )
             .await
             else {
                 continue;
             };
-            let app_name: String = app_proxy.get_property("Name").await.unwrap_or_default();
+            let app_name: String = timeout(
+                self.call_timeout(started),
+                app_proxy.get_property("Name"),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
             let class_match = !window.app_class.is_empty()
                 && app_name.to_lowercase().contains(&window.app_class);
 
-            let Ok(children) = app_proxy
-                .call::<_, _, Vec<(String, zbus::zvariant::OwnedObjectPath)>>("GetChildren", &())
-                .await
+            let Ok(Ok(children)) = timeout(
+                self.call_timeout(started),
+                app_proxy.call::<_, _, Vec<(String, zbus::zvariant::OwnedObjectPath)>>(
+                    "GetChildren",
+                    &(),
+                ),
+            )
+            .await
             else {
                 continue;
             };
             for (c_bus, c_path) in children {
-                let Ok(win_proxy) = zbus::Proxy::new(
-                    &a11y_conn,
-                    c_bus.as_str(),
-                    c_path.as_str(),
-                    "org.a11y.atspi.Accessible",
+                if self.remaining_budget(started).is_zero() {
+                    break;
+                }
+                let Ok(Ok(win_proxy)) = timeout(
+                    self.call_timeout(started),
+                    zbus::Proxy::new(
+                        &a11y_conn,
+                        c_bus.as_str(),
+                        c_path.as_str(),
+                        "org.a11y.atspi.Accessible",
+                    ),
                 )
                 .await
                 else {
                     continue;
                 };
-                let states: Vec<u32> = win_proxy.call("GetState", &()).await.unwrap_or_default();
-                let is_active = has_atspi_state(&states, 1); // STATE_ACTIVE = 1
-                let w_name: String = win_proxy.get_property("Name").await.unwrap_or_default();
+                let states: Vec<u32> = timeout(
+                    self.call_timeout(started),
+                    win_proxy.call("GetState", &()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                if has_atspi_state(&states, STATE_DEFUNCT) {
+                    continue;
+                }
+                let is_active = has_atspi_state(&states, STATE_ACTIVE);
+                let w_name: String = timeout(
+                    self.call_timeout(started),
+                    win_proxy.get_property("Name"),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
                 if is_active && (class_match || target_window.is_none()) {
                     target_window = Some((c_bus.clone(), c_path.to_string()));
                     if class_match {
@@ -333,9 +436,14 @@ impl AtsPiExtractor {
         };
 
         // Query root window component extents for coordinate normalization
-        let (rx, ry, rw, rh) = query_component_extents(&a11y_conn, &win_bus, &win_path)
-            .await
-            .unwrap_or((0, 0, window.width, window.height));
+        let (rx, ry, rw, rh) = query_component_extents(
+            &a11y_conn,
+            &win_bus,
+            &win_path,
+            self.call_timeout(started),
+        )
+        .await
+        .unwrap_or((0, 0, window.width, window.height));
         let (off_x, off_y, scale_div, coord_space) =
             resolve_coordinate_transform(window, rx, ry, rw, rh);
 
@@ -348,35 +456,59 @@ impl AtsPiExtractor {
         while let Some((bus, path, depth)) = stack.pop() {
             if visited >= self.cfg.max_visited_nodes
                 || raw_elements.len() >= self.cfg.max_interactive_elements
-                || started.elapsed().as_millis() as u64 >= self.cfg.extraction_deadline_ms
+                || self.remaining_budget(started).is_zero()
             {
                 truncated = true;
                 break;
             }
             visited += 1;
 
-            let Ok(acc) = zbus::Proxy::new(
-                &a11y_conn,
-                bus.as_str(),
-                path.as_str(),
-                "org.a11y.atspi.Accessible",
+            let Ok(Ok(acc)) = timeout(
+                self.call_timeout(started),
+                zbus::Proxy::new(
+                    &a11y_conn,
+                    bus.as_str(),
+                    path.as_str(),
+                    "org.a11y.atspi.Accessible",
+                ),
             )
             .await
             else {
                 continue;
             };
 
-            let states: Vec<u32> = acc.call("GetState", &()).await.unwrap_or_default();
-            // Prune invisible/non-showing/defunct subtrees (VISIBLE=30, SHOWING=25, DEFUNCT=6)
-            if depth > 0 && (!has_atspi_state(&states, 25) || has_atspi_state(&states, 6)) {
+            let Ok(Ok(states)) = timeout(
+                self.call_timeout(started),
+                acc.call::<_, _, Vec<u32>>("GetState", &()),
+            )
+            .await
+            else {
+                continue;
+            };
+            // Prune non-SHOWING or DEFUNCT subtrees early (depth > 0 keeps the root window traversable).
+            if depth > 0
+                && (!has_atspi_state(&states, STATE_SHOWING)
+                    || has_atspi_state(&states, STATE_DEFUNCT))
+            {
                 continue;
             }
 
-            let role_id: u32 = acc.call("GetRole", &()).await.unwrap_or(0);
-            let name: String = acc.get_property("Name").await.unwrap_or_default();
+            let role_id: u32 = timeout(self.call_timeout(started), acc.call("GetRole", &()))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(0);
+            let is_password = is_password_node(role_id, interactive_role_tag(role_id));
+            let name: String = timeout(self.call_timeout(started), acc.get_property("Name"))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
 
             if let Some(tag) = interactive_role_tag(role_id) {
-                if let Some((ex, ey, ew, eh)) = query_component_extents(&a11y_conn, &bus, &path).await
+                if let Some((ex, ey, ew, eh)) =
+                    query_component_extents(&a11y_conn, &bus, &path, self.call_timeout(started))
+                        .await
                 {
                     let sw = (ew as f64 / scale_div).round() as i32;
                     let sh = (eh as f64 / scale_div).round() as i32;
@@ -384,28 +516,29 @@ impl AtsPiExtractor {
                         let sx = (ex as f64 / scale_div).round() as i32 + off_x;
                         let sy = (ey as f64 / scale_div).round() as i32 + off_y;
                         let mut flags = Vec::new();
-                        if has_atspi_state(&states, 11) {
+                        if has_atspi_state(&states, STATE_FOCUSED) {
                             flags.push("focused".to_string());
                         }
-                        if !has_atspi_state(&states, 24) {
+                        if !has_atspi_state(&states, STATE_SENSITIVE) {
                             flags.push("disabled".to_string());
                         }
-                        if has_atspi_state(&states, 4) {
+                        if has_atspi_state(&states, STATE_CHECKED) {
                             flags.push("checked".to_string());
                         }
-                        if has_atspi_state(&states, 23) {
+                        if has_atspi_state(&states, STATE_SELECTED) {
                             flags.push("selected".to_string());
                         }
-                        if has_atspi_state(&states, 9) {
+                        if has_atspi_state(&states, STATE_EDITABLE) {
                             flags.push("editable".to_string());
                         }
-                        if tag == "password" {
+                        if is_password {
                             flags.push("password".to_string());
                         }
                         raw_elements.push(UIElement {
                             id: 0,
                             role: tag.to_string(),
                             label: name.clone(),
+                            // Never read value for password fields or other nodes here.
                             value: None,
                             x: sx,
                             y: sy,
@@ -426,10 +559,16 @@ impl AtsPiExtractor {
                 }
             }
 
-            if depth < self.cfg.max_depth {
-                if let Ok(children) = acc
-                    .call::<_, _, Vec<(String, zbus::zvariant::OwnedObjectPath)>>("GetChildren", &())
-                    .await
+            // Never descend into password field children (security hardening).
+            if !is_password && depth < self.cfg.max_depth {
+                if let Ok(Ok(children)) = timeout(
+                    self.call_timeout(started),
+                    acc.call::<_, _, Vec<(String, zbus::zvariant::OwnedObjectPath)>>(
+                        "GetChildren",
+                        &(),
+                    ),
+                )
+                .await
                 {
                     for (cb, cp) in children.into_iter().rev() {
                         stack.push((cb, cp.to_string(), depth + 1));
@@ -455,6 +594,11 @@ impl AtsPiExtractor {
     }
 }
 
+fn is_password_node(role_id: u32, role_name: Option<&str>) -> bool {
+    role_id == ROLE_PASSWORD_TEXT
+        || role_name.is_some_and(|r| r.eq_ignore_ascii_case("password"))
+}
+
 fn has_atspi_state(bitmask: &[u32], state_bit: u32) -> bool {
     let idx = (state_bit / 32) as usize;
     let bit = state_bit % 32;
@@ -465,12 +609,20 @@ async fn query_component_extents(
     conn: &Connection,
     bus: &str,
     path: &str,
+    call_timeout: Duration,
 ) -> Option<(i32, i32, i32, i32)> {
-    let comp = zbus::Proxy::new(conn, bus, path, "org.a11y.atspi.Component")
-        .await
-        .ok()?;
+    let comp = timeout(
+        call_timeout,
+        zbus::Proxy::new(conn, bus, path, "org.a11y.atspi.Component"),
+    )
+    .await
+    .ok()?
+    .ok()?;
     // coord_type 0 = ATSPI_COORD_TYPE_SCREEN (DESKTOP_COORDS)
-    let rect: (i32, i32, i32, i32) = comp.call("GetExtents", &(0u32,)).await.ok()?;
+    let rect: (i32, i32, i32, i32) = timeout(call_timeout, comp.call("GetExtents", &(0u32,)))
+        .await
+        .ok()?
+        .ok()?;
     Some(rect)
 }
 
@@ -555,5 +707,25 @@ mod tests {
         assert_eq!(h1, h2);
         assert_eq!(h1.len(), 8);
         assert!(dsl2.contains("snap=s0002"));
+    }
+
+    #[test]
+    fn password_detection_covers_numeric_role_and_role_name() {
+        assert!(is_password_node(ROLE_PASSWORD_TEXT, None));
+        assert!(is_password_node(0, Some("password")));
+        assert!(is_password_node(0, Some("PASSWORD")));
+        assert!(!is_password_node(61, Some("input")));
+        assert!(!is_password_node(43, None));
+    }
+
+    #[test]
+    fn atspi_state_bitmask_checks_showing_and_defunct() {
+        let showing = vec![1u32 << STATE_SHOWING];
+        assert!(has_atspi_state(&showing, STATE_SHOWING));
+        assert!(!has_atspi_state(&showing, STATE_DEFUNCT));
+
+        let defunct = vec![(1u32 << STATE_SHOWING) | (1u32 << STATE_DEFUNCT)];
+        assert!(has_atspi_state(&defunct, STATE_DEFUNCT));
+        assert!(!has_atspi_state(&[], STATE_SHOWING));
     }
 }

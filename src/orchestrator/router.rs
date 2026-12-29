@@ -4,6 +4,84 @@ use crate::config::D1OmniConfig;
 use crate::types::{D1Response, UIElement, UISnapshot};
 use std::collections::{BTreeMap, HashSet};
 
+const BROWSER_CLASSES: &[&str] = &[
+    "helium",
+    "chromium",
+    "chrome",
+    "firefox",
+    "brave",
+    "vivaldi",
+    "zen",
+    "librewolf",
+    "edge",
+    "epiphany",
+];
+
+const SILENT_KEYS: &[&str] = &["ctrl+s", "ctrl+c", "ctrl+z"];
+
+const STOPWORDS: &[&str] = &[
+    "the", "and", "for", "with", "from", "into", "that", "this", "your", "you", "are", "was",
+    "were", "has", "have", "had", "not", "but", "can", "will", "just", "now", "please", "to",
+    "in", "on", "at", "of", "by", "an", "or", "is", "it", "be", "as", "me", "my", "we", "our",
+    "do", "go",
+];
+
+/// Returns `true` if `app_class` identifies a known desktop web browser.
+pub fn is_browser(app_class: &str) -> bool {
+    let lower = app_class.to_lowercase();
+    BROWSER_CLASSES.iter().any(|b| lower.contains(b))
+}
+
+/// Canonicalize an action into a stable key for loop detection.
+/// For `hotkey`, lowercases keys and sorts modifier keys so `ctrl+shift+t` and
+/// `shift+ctrl+t` produce the identical key.
+pub fn canonical_action_key(tool: &str, args_json: &str) -> String {
+    let prefix = format!("{tool}:");
+    if args_json.starts_with(&prefix) {
+        return args_json.to_string();
+    }
+    if tool == "hotkey" {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(args_json) {
+            if let Some(arr) = val.get("keys").and_then(|v| v.as_array()) {
+                let mut modifiers: Vec<String> = Vec::new();
+                let mut keys: Vec<String> = Vec::new();
+                for item in arr {
+                    if let Some(raw) = item.as_str() {
+                        let k = match raw.trim().to_lowercase().as_str() {
+                            "control" => "ctrl".to_string(),
+                            "meta" | "win" => "super".to_string(),
+                            other => other.to_string(),
+                        };
+                        if matches!(k.as_str(), "ctrl" | "shift" | "alt" | "super") {
+                            if !modifiers.contains(&k) {
+                                modifiers.push(k);
+                            }
+                        } else if !k.is_empty() {
+                            keys.push(k);
+                        }
+                    }
+                }
+                modifiers.sort_unstable();
+                modifiers.extend(keys);
+                return format!("{prefix}{}", modifiers.join("+"));
+            }
+        }
+    }
+    format!("{prefix}{args_json}")
+}
+
+fn is_loop_exempt(tool: &str, canon_key: &str) -> bool {
+    if tool == "type_text" {
+        return true;
+    }
+    if tool == "hotkey" {
+        if let Some(combo) = canon_key.strip_prefix("hotkey:") {
+            return SILENT_KEYS.contains(&combo);
+        }
+    }
+    false
+}
+
 /// Rank AT-SPI2 elements by lexical overlap + interactive role bonus and return top `<= max_candidates`
 /// formatted for `d1-omni-600M` `target_element.criteria` plus `"NONE"`.
 pub fn select_top_candidates(
@@ -64,7 +142,7 @@ pub fn select_top_candidates(
 fn tokenize(s: &str) -> HashSet<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|t| t.len() >= 2)
+        .filter(|t| t.len() >= 2 && !STOPWORDS.contains(t))
         .map(|t| t.to_string())
         .collect()
 }
@@ -103,24 +181,36 @@ pub fn should_plan_upfront(goal: &str, snap: &UISnapshot, plan_first: bool) -> b
 }
 
 /// Detect identical action repetition (`>= 2` in `window`) or `A -> B -> A -> B` oscillation.
+/// Uses `canonical_action_key` and excludes `SILENT_KEYS` (`ctrl+s`, `ctrl+c`, `ctrl+z`) and `type_text`.
 pub fn detect_action_loop(recent_actions: &[(String, String)], window: usize) -> bool {
     let n = recent_actions.len();
     if n < 2 {
         return false;
     }
+    let last_raw = &recent_actions[n - 1];
+    let last_canon = canonical_action_key(&last_raw.0, &last_raw.1);
+    if is_loop_exempt(&last_raw.0, &last_canon) {
+        return false;
+    }
+
+    let canon: Vec<(String, String)> = recent_actions
+        .iter()
+        .map(|(tool, args)| (tool.clone(), canonical_action_key(tool, args)))
+        .collect();
+
     // Check A -> B -> A -> B oscillation
     if n >= 4
-        && recent_actions[n - 1] == recent_actions[n - 3]
-        && recent_actions[n - 2] == recent_actions[n - 4]
-        && recent_actions[n - 1] != recent_actions[n - 2]
+        && canon[n - 1].1 == canon[n - 3].1
+        && canon[n - 2].1 == canon[n - 4].1
+        && canon[n - 1].1 != canon[n - 2].1
+        && !is_loop_exempt(&canon[n - 2].0, &canon[n - 2].1)
     {
         return true;
     }
     // Check identical repeat >= 2 within window
     let start = n.saturating_sub(window.max(2));
-    let tail = &recent_actions[start..];
-    let last = &tail[tail.len() - 1];
-    let count = tail.iter().filter(|a| *a == last).count();
+    let tail = &canon[start..];
+    let count = tail.iter().filter(|(_, key)| *key == last_canon).count();
     count >= 2
 }
 
@@ -256,6 +346,84 @@ mod tests {
             ("type_text".to_string(), "hi".to_string()),
         ];
         assert!(!detect_action_loop(&ok, 4));
+    }
+
+    #[test]
+    fn is_browser_matches_known_browsers() {
+        assert!(is_browser("helium"));
+        assert!(is_browser("org.mozilla.firefox"));
+        assert!(is_browser("Google-Chrome"));
+        assert!(is_browser("Brave-browser"));
+        assert!(is_browser("chromium"));
+        assert!(is_browser("vivaldi"));
+        assert!(is_browser("zen"));
+        assert!(is_browser("librewolf"));
+        assert!(is_browser("microsoft-edge"));
+        assert!(is_browser("epiphany"));
+        assert!(!is_browser("kitty"));
+        assert!(!is_browser("dolphin"));
+    }
+
+    #[test]
+    fn canonical_action_key_sorts_hotkey_modifiers() {
+        let k1 = canonical_action_key("hotkey", r#"{"keys":["ctrl","shift","t"]}"#);
+        let k2 = canonical_action_key("hotkey", r#"{"keys":["SHIFT","Control","t"]}"#);
+        assert_eq!(k1, "hotkey:ctrl+shift+t");
+        assert_eq!(k1, k2);
+        // Idempotent when already canonicalized
+        assert_eq!(canonical_action_key("hotkey", &k1), k1);
+    }
+
+    #[test]
+    fn loop_detection_canonicalizes_hotkeys_and_excludes_silent_keys_and_typing() {
+        let hotkey_loop = vec![
+            ("hotkey".to_string(), r#"{"keys":["ctrl","shift","t"]}"#.to_string()),
+            ("hotkey".to_string(), r#"{"keys":["shift","ctrl","t"]}"#.to_string()),
+        ];
+        assert!(detect_action_loop(&hotkey_loop, 4));
+
+        for combo in [
+            r#"{"keys":["ctrl","s"]}"#,
+            r#"{"keys":["ctrl","c"]}"#,
+            r#"{"keys":["ctrl","z"]}"#,
+        ] {
+            let silent = vec![
+                ("hotkey".to_string(), combo.to_string()),
+                ("hotkey".to_string(), combo.to_string()),
+            ];
+            assert!(!detect_action_loop(&silent, 4), "should ignore {combo}");
+        }
+
+        let typing = vec![
+            ("type_text".to_string(), r#"{"text":"abc"}"#.to_string()),
+            ("type_text".to_string(), r#"{"text":"abc"}"#.to_string()),
+        ];
+        assert!(!detect_action_loop(&typing, 4));
+    }
+
+    #[test]
+    fn select_top_candidates_filters_stopwords() {
+        let make_el = |id: u32, role: &str, label: &str| UIElement {
+            id,
+            role: role.to_string(),
+            label: label.to_string(),
+            value: None,
+            x: 0,
+            y: 0,
+            width: 50,
+            height: 20,
+            cx: 25,
+            cy: 10,
+            flags: vec![],
+        };
+        let elements = vec![
+            make_el(1, "btn", "The and for"),
+            make_el(2, "btn", "Settings"),
+            make_el(3, "btn", "Help"),
+        ];
+        let cands = select_top_candidates(&elements, "open the settings for me", 1);
+        assert!(cands.contains_key("id_2"));
+        assert!(!cands.contains_key("id_1"));
     }
 
     #[test]
