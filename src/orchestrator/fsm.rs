@@ -583,7 +583,8 @@ impl Orchestrator {
             let mut chosen_action: Option<(TierName, ToolCall, f64, LLMUsage)> = None;
 
             // FAST MOTOR: Dexter-1-0.8B direct pixel action (skips OCR and Qwen4 vision!)
-            if escalate_reason.is_none() {
+            // Stop calling Dexter if 2 consecutive actions left the UI unchanged so we never loop!
+            if escalate_reason.is_none() && unchanged_streak < 2 {
                 if let (Some(ref dx), Some(ref vf)) = (&self.dexter, &pending_vision) {
                     let active_sg = current_active_subgoal(&subgoals);
                     let instr = active_sg

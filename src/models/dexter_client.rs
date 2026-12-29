@@ -14,7 +14,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +43,7 @@ pub struct DexterClient {
     cfg: DexterConfig,
     session_id: String,
     step_ms: Arc<AtomicU64>,
+    last_xy: Arc<Mutex<(f64, f64)>>,
 }
 
 impl DexterClient {
@@ -59,6 +60,7 @@ impl DexterClient {
             cfg,
             session_id,
             step_ms: Arc::new(AtomicU64::new(0)),
+            last_xy: Arc::new(Mutex::new((0.5, 0.5))),
         })
     }
 
@@ -99,13 +101,14 @@ impl DexterClient {
         let raw_b64 = encode_frame_for_dexter_grid(frame)?;
         let prev_ms = self.step_ms.fetch_add(1000, Ordering::Relaxed);
         let t_sec = (prev_ms as f64) / 1000.0;
+        let (lx, ly) = self.last_xy.lock().map(|g| *g).unwrap_or((0.5, 0.5));
 
         let body = json!({
             "session_id": self.session_id,
             "instruction": instruction,
             "observations": [
                 {
-                    "state": [0.0, 0.0, 0, 0, 0],
+                    "state": [lx, ly, 0, 0, 0],
                     "t": t_sec,
                     "frame": raw_b64
                 }
@@ -127,6 +130,17 @@ impl DexterClient {
         }
         let v: Value = resp.json().await.context("Dexter invalid JSON response")?;
         let latency_ms = started.elapsed().as_millis() as u64;
+        if let Some(last) = v.get("rows").and_then(|r| r.as_array()).and_then(|a| a.last()) {
+            if let Some(arr) = last.as_array() {
+                if arr.len() >= 2 {
+                    if let (Some(x), Some(y)) = (arr[0].as_f64(), arr[1].as_f64()) {
+                        if let Ok(mut g) = self.last_xy.lock() {
+                            *g = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            }
+        }
         Ok((parse_dexter_response(&v), latency_ms))
     }
 
@@ -279,16 +293,8 @@ pub fn parse_dexter_response(v: &Value) -> DexterDecision {
                 confidence: 0.85,
             };
         }
-        // Trajectory without button press: move/click at predicted endpoint
-        if let Some((x, y)) = last_xy {
-            return DexterDecision::Click {
-                x: to_norm_1000(x),
-                y: to_norm_1000(y),
-                button: "left",
-                double_click: false,
-                confidence: 0.65,
-            };
-        }
+        // Do NOT synthesize a fake click when Dexter didn't actually press a button or scroll!
+        let _ = last_xy;
         return DexterDecision::None;
     }
 
@@ -419,6 +425,15 @@ mod tests {
             parse_dexter_response(&done),
             DexterDecision::Done { confidence: 0.95 }
         );
+
+        let no_click = json!({
+            "rows": [
+                [0.264, 0.208, 0.0, 0.0, 0.0],
+                [0.264, 0.208, 0.0, 0.0, 0.0]
+            ],
+            "step_status": "none"
+        });
+        assert_eq!(parse_dexter_response(&no_click), DexterDecision::None);
     }
 
     #[test]
