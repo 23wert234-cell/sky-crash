@@ -186,7 +186,7 @@ impl DesktopBackend for LiveDesktopBackend {
                         )
                     };
                     self.driver.click_xy(sx, sy, btn, clicks, None).await?;
-                    Ok("OK".to_string())
+                    Ok(format!("OK @ ({sx},{sy})"))
                 } else {
                     Err(ActuationError::InvalidArgs("click requires element_id or (x,y)".to_string()))
                 }

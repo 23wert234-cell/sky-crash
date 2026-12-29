@@ -6,7 +6,6 @@
 //! and parses NInfer's `rows: [[x, y, left, right, scroll], ...]` + `step_status` response.
 
 use crate::config::DexterConfig;
-use crate::perception::vision::backproject_normalized_xy;
 use crate::types::{ToolCall, VisionFrame};
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
@@ -144,8 +143,9 @@ impl DexterClient {
         Ok((parse_dexter_response(&v), latency_ms))
     }
 
-    /// Convert a `DexterDecision` into a Sky Crash `ToolCall` in desktop-global coordinates.
-    pub fn to_tool_call(&self, dec: &DexterDecision, frame: &VisionFrame) -> Option<ToolCall> {
+    /// Convert a `DexterDecision` into a Sky Crash `ToolCall` with normalized `[0..1000]` coords.
+    /// `LiveDesktopBackend::execute_tool` performs the single back-projection to global pixels.
+    pub fn to_tool_call(&self, dec: &DexterDecision, _frame: &VisionFrame) -> Option<ToolCall> {
         match dec {
             DexterDecision::Click {
                 x,
@@ -153,18 +153,15 @@ impl DexterClient {
                 button,
                 double_click,
                 confidence,
-            } if *confidence >= self.cfg.min_confidence => {
-                let (gx, gy) = backproject_normalized_xy(*x, *y, frame);
-                Some(ToolCall {
-                    tool: "click".to_string(),
-                    args: json!({
-                        "x": gx,
-                        "y": gy,
-                        "button": button,
-                        "double_click": double_click
-                    }),
-                })
-            }
+            } if *confidence >= self.cfg.min_confidence => Some(ToolCall {
+                tool: "click".to_string(),
+                args: json!({
+                    "x": x,
+                    "y": y,
+                    "button": button,
+                    "double_click": double_click
+                }),
+            }),
             DexterDecision::Scroll {
                 direction,
                 amount,
