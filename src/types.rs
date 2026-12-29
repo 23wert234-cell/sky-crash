@@ -187,8 +187,11 @@ pub struct ToolCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubgoalStatus {
+    #[serde(alias = "todo", alias = "queued")]
     Pending,
+    #[serde(alias = "in_progress", alias = "running")]
     Active,
+    #[serde(alias = "completed", alias = "complete", alias = "finished")]
     Done,
 }
 

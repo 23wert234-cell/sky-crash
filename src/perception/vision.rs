@@ -123,6 +123,7 @@ pub async fn capture_window_vision(
     cfg: &VisionConfig,
 ) -> Result<VisionFrame> {
     let started = Instant::now();
+    let mut effective_win = win.clone();
     let raw_png = match win.compositor {
         CompositorType::Hyprland => {
             let geom = format!("{},{} {}x{}", win.x, win.y, win.width, win.height);
@@ -149,8 +150,20 @@ pub async fn capture_window_vision(
             let tmp = PathBuf::from(&cfg.kde_shm_dir)
                 .join(format!("skycrash_{}.jpg", uuid::Uuid::new_v4()));
             let tmp_str = tmp.to_string_lossy().to_string();
+            // Never screenshot Sky Crash's own HUD/Console window — capture full screen instead!
+            let is_self = win.app_class.to_ascii_lowercase().contains("sky-crash")
+                || win.title.to_ascii_lowercase().contains("sky crash");
+            let mode = if is_self {
+                effective_win.x = win.monitor_x;
+                effective_win.y = win.monitor_y;
+                effective_win.width = win.monitor_width.max(1);
+                effective_win.height = win.monitor_height.max(1);
+                "-f"
+            } else {
+                "-a"
+            };
             let status = Command::new("spectacle")
-                .args(["-b", "-n", "-a", "-o", &tmp_str])
+                .args(["-b", "-n", mode, "-o", &tmp_str])
                 .status()
                 .await
                 .context("Failed executing spectacle")?;
@@ -165,7 +178,7 @@ pub async fn capture_window_vision(
     };
 
     let capture_ms = started.elapsed().as_millis() as u64;
-    process_screenshot_bytes(&raw_png, win, elements, cfg, capture_ms)
+    process_screenshot_bytes(&raw_png, &effective_win, elements, cfg, capture_ms)
 }
 
 #[cfg(test)]

@@ -1,14 +1,20 @@
-//! HTTP client for `SteelmanLabs/Dexter-1-0.8B` (Vision-Language-Action GUI motor model).
+//! HTTP client for `WaveCut/Dexter-1-0.8B-NInfer-all` (`/v1/step` Vision-Language-Action motor).
 //!
-//! Given a short instruction (e.g. `"Click Compose"`) and a single screenshot frame, Dexter
-//! predicts direct normalized `[0..1000]` pointer coordinates and gestures (`click`, `double_click`,
-//! `right_click`, `scroll`, `done`) without needing AT-SPI2 or Tesseract OCR.
+//! Sends the exact NInfer-verified `/v1/step` JSON schema:
+//! `{ "session_id": "...", "instruction": "...", "observations": [{ "state": [0,0,0,0,0], "t": ..., "frame": "<raw b64 JPEG>" }] }`
+//! with frames resized to the server's exact supported grids (`960x512`, `896x544`, `864x576`, `800x608`),
+//! and parses NInfer's `rows: [[x, y, left, right, scroll], ...]` + `step_status` response.
 
 use crate::config::DexterConfig;
 use crate::perception::vision::backproject_normalized_xy;
 use crate::types::{ToolCall, VisionFrame};
 use anyhow::{bail, Context, Result};
+use base64::Engine as _;
+use image::codecs::jpeg::JpegEncoder;
+use image::imageops::FilterType;
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,13 +42,14 @@ pub struct DexterClient {
     http: reqwest::Client,
     cfg: DexterConfig,
     session_id: String,
+    step_ms: Arc<AtomicU64>,
 }
 
 impl DexterClient {
     pub fn new(cfg: DexterConfig) -> Result<Self> {
         let http = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(400))
-            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(1.5)))
+            .timeout(Duration::from_secs_f64(cfg.timeout_s.max(3.0)))
             .tcp_nodelay(true)
             .build()
             .context("Failed to build reqwest client for Dexter")?;
@@ -51,15 +58,16 @@ impl DexterClient {
             http,
             cfg,
             session_id,
+            step_ms: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.session_id
     }
 
     pub fn config(&self) -> &DexterConfig {
         &self.cfg
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     fn base(&self) -> &str {
@@ -81,20 +89,29 @@ impl DexterClient {
         false
     }
 
-    /// Ask Dexter-1-0.8B for the next low-level mouse action on `frame`.
+    /// Ask Dexter-1-0.8B (`POST /v1/step`) for the next low-level mouse action on `frame`.
     pub async fn predict_action(
         &self,
         instruction: &str,
         frame: &VisionFrame,
     ) -> Result<(DexterDecision, u64)> {
         let url = format!("{}/v1/step", self.base());
+        let raw_b64 = encode_frame_for_dexter_grid(frame)?;
+        let prev_ms = self.step_ms.fetch_add(1000, Ordering::Relaxed);
+        let t_sec = (prev_ms as f64) / 1000.0;
+
         let body = json!({
             "session_id": self.session_id,
-            "model": self.cfg.model,
             "instruction": instruction,
-            "image": frame.data_uri,
-            "coord_space": "norm_1000"
+            "observations": [
+                {
+                    "state": [0.0, 0.0, 0, 0, 0],
+                    "t": t_sec,
+                    "frame": raw_b64
+                }
+            ]
         });
+
         let started = Instant::now();
         let resp = self
             .http
@@ -150,6 +167,38 @@ impl DexterClient {
     }
 }
 
+/// Choose the closest served Dexter grid for the given aspect ratio.
+/// Served grids: `800x608`, `864x576`, `896x544`, `960x512`.
+pub fn pick_dexter_grid(width: u32, height: u32) -> (u32, u32) {
+    const GRIDS: [(u32, u32); 4] = [(800, 608), (864, 576), (896, 544), (960, 512)];
+    let target_ar = (width.max(1) as f64) / (height.max(1) as f64);
+    *GRIDS
+        .iter()
+        .min_by(|a, b| {
+            let da = ((a.0 as f64 / a.1 as f64) - target_ar).abs();
+            let db = ((b.0 as f64 / b.1 as f64) - target_ar).abs();
+            da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(&(896, 544))
+}
+
+fn encode_frame_for_dexter_grid(frame: &VisionFrame) -> Result<String> {
+    let (gw, gh) = pick_dexter_grid(frame.logical_width.max(1) as u32, frame.logical_height.max(1) as u32);
+    if frame.scaled_width == gw && frame.scaled_height == gh && !frame.jpeg_b64.is_empty() {
+        return Ok(frame.jpeg_b64.clone());
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(&frame.jpeg_b64)
+        .context("Failed decoding VisionFrame JPEG for Dexter")?;
+    let img = image::load_from_memory(&raw).context("Failed parsing VisionFrame image for Dexter")?;
+    let resized = img.resize_exact(gw, gh, FilterType::Triangle).to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 75);
+    enc.encode_image(&resized)
+        .context("Failed encoding Dexter grid JPEG")?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(&out))
+}
+
 /// Normalize coordinates from either `[0..1]` floats or `[0..1000]` ints into `[0..1000]`.
 fn to_norm_1000(val: f64) -> i32 {
     if (0.0..=1.0).contains(&val) {
@@ -159,8 +208,91 @@ fn to_norm_1000(val: f64) -> i32 {
     }
 }
 
-/// Parse common Dexter server JSON shapes into a typed `DexterDecision`.
+/// Parse NInfer `Dexter-1` `/v1/step` responses (`rows` + `step_status`) and generic JSON fallbacks.
 pub fn parse_dexter_response(v: &Value) -> DexterDecision {
+    // 1. Native NInfer Dexter-1 format:
+    // { "rows": [[x, y, left, right, scroll], ...], "step_status": "none" | "done" | ... }
+    if let Some(rows) = v.get("rows").and_then(|r| r.as_array()) {
+        let status = v
+            .get("step_status")
+            .and_then(|s| s.as_str())
+            .unwrap_or("none")
+            .to_ascii_lowercase();
+        if matches!(status.as_str(), "done" | "complete" | "success" | "finished") {
+            return DexterDecision::Done { confidence: 0.95 };
+        }
+        let mut last_xy: Option<(f64, f64)> = None;
+        let mut left_presses = 0usize;
+        let mut prev_left = false;
+        let mut press_xy: Option<(f64, f64)> = None;
+        let mut right_xy: Option<(f64, f64)> = None;
+        let mut max_scroll: f64 = 0.0;
+
+        for row in rows {
+            let Some(arr) = row.as_array() else { continue };
+            if arr.len() < 5 {
+                continue;
+            }
+            let x = arr[0].as_f64().unwrap_or(0.0);
+            let y = arr[1].as_f64().unwrap_or(0.0);
+            let left = arr[2].as_f64().unwrap_or(0.0);
+            let right = arr[3].as_f64().unwrap_or(0.0);
+            let scroll = arr[4].as_f64().unwrap_or(0.0);
+            last_xy = Some((x, y));
+
+            let is_left = left > 0.5;
+            if is_left && !prev_left {
+                left_presses += 1;
+                press_xy = Some((x, y));
+            }
+            prev_left = is_left;
+            if right > 0.5 && right_xy.is_none() {
+                right_xy = Some((x, y));
+            }
+            if scroll.abs() > max_scroll.abs() {
+                max_scroll = scroll;
+            }
+        }
+
+        if let Some((x, y)) = press_xy {
+            return DexterDecision::Click {
+                x: to_norm_1000(x),
+                y: to_norm_1000(y),
+                button: "left",
+                double_click: left_presses >= 2,
+                confidence: 0.9,
+            };
+        }
+        if let Some((x, y)) = right_xy {
+            return DexterDecision::Click {
+                x: to_norm_1000(x),
+                y: to_norm_1000(y),
+                button: "right",
+                double_click: false,
+                confidence: 0.9,
+            };
+        }
+        if max_scroll.abs() > 0.25 {
+            return DexterDecision::Scroll {
+                direction: if max_scroll < 0.0 { "down" } else { "up" },
+                amount: 3,
+                confidence: 0.85,
+            };
+        }
+        // Trajectory without button press: move/click at predicted endpoint
+        if let Some((x, y)) = last_xy {
+            return DexterDecision::Click {
+                x: to_norm_1000(x),
+                y: to_norm_1000(y),
+                button: "left",
+                double_click: false,
+                confidence: 0.65,
+            };
+        }
+        return DexterDecision::None;
+    }
+
+    // 2. Generic JSON fallback (`{action, x, y}` / `{gesture, pointer}`)
     let action = v
         .get("action")
         .or_else(|| v.get("gesture"))
@@ -232,6 +364,62 @@ pub fn parse_dexter_response(v: &Value) -> DexterDecision {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_best_dexter_served_grid() {
+        assert_eq!(pick_dexter_grid(1920, 1080), (960, 512));
+        assert_eq!(pick_dexter_grid(1280, 800), (896, 544));
+        assert_eq!(pick_dexter_grid(1024, 768), (800, 608));
+    }
+
+    #[test]
+    fn parses_live_ninfer_rows_and_status_response() {
+        let live = json!({
+            "first_t": 0.066,
+            "inference_ms": 650.0,
+            "rows": [
+                [0.25, 0.20, 0.0, 0.0, 0.0],
+                [0.25, 0.20, 1.0, 0.0, 0.0],
+                [0.25, 0.20, 0.0, 0.0, 0.0]
+            ],
+            "step_status": "none"
+        });
+        assert_eq!(
+            parse_dexter_response(&live),
+            DexterDecision::Click {
+                x: 250,
+                y: 200,
+                button: "left",
+                double_click: false,
+                confidence: 0.9
+            }
+        );
+
+        let dbl = json!({
+            "rows": [
+                [0.5, 0.5, 1.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0, 0.0, 0.0],
+                [0.5, 0.5, 1.0, 0.0, 0.0]
+            ],
+            "step_status": "none"
+        });
+        assert_eq!(
+            parse_dexter_response(&dbl),
+            DexterDecision::Click {
+                x: 500,
+                y: 500,
+                button: "left",
+                double_click: true,
+                confidence: 0.9
+            }
+        );
+
+        let done = json!({"rows": [], "step_status": "done"});
+        assert_eq!(
+            parse_dexter_response(&done),
+            DexterDecision::Done { confidence: 0.95 }
+        );
+    }
 
     #[test]
     fn parses_dexter_norm_float_and_int_responses() {

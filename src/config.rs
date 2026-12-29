@@ -138,8 +138,8 @@ impl FastModelConfig {
             fast_temperature: self.temperature,
             smart_temperature: self.temperature,
             fast_max_tokens: self.max_tokens,
-            smart_max_tokens: self.max_tokens.max(128),
-            hard_recovery_max_tokens: self.max_tokens.max(256),
+            smart_max_tokens: self.max_tokens.max(512),
+            hard_recovery_max_tokens: self.max_tokens.max(768),
             timeout_s: self.timeout_s,
             supports_vision: true,
         }
