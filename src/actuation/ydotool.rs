@@ -43,6 +43,25 @@ pub struct YdotoolDriver {
     killswitch: Arc<KillSwitch>,
 }
 
+/// RAII guard that marks `KillSwitch::mouse_busy` only while Sky Crash is actively
+/// moving, clicking, dragging, or scrolling the mouse cursor.
+struct MouseBusyGuard {
+    ks: Arc<KillSwitch>,
+}
+
+impl MouseBusyGuard {
+    fn acquire(ks: &Arc<KillSwitch>) -> Self {
+        ks.set_mouse_busy(true);
+        Self { ks: Arc::clone(ks) }
+    }
+}
+
+impl Drop for MouseBusyGuard {
+    fn drop(&mut self) {
+        self.ks.set_mouse_busy(false);
+    }
+}
+
 impl YdotoolDriver {
     pub fn new(cfg: ActuationConfig, killswitch: Arc<KillSwitch>) -> Self {
         Self { cfg, killswitch }
@@ -157,6 +176,7 @@ impl YdotoolDriver {
                 return Err(ActuationError::OutOfBounds(x, y));
             }
         }
+        let _busy = MouseBusyGuard::acquire(&self.killswitch);
         self.move_absolute(x, y).await?;
         tokio::time::sleep(Duration::from_millis(self.cfg.click_settle_delay_ms)).await;
         let hex = mouse_button_hex(button, "click");
@@ -191,6 +211,7 @@ impl YdotoolDriver {
         steps: u32,
         duration_ms: u64,
     ) -> Result<(), ActuationError> {
+        let _busy = MouseBusyGuard::acquire(&self.killswitch);
         self.move_absolute(x1, y1).await?;
         let down = mouse_button_hex(button, "down");
         let up = mouse_button_hex(button, "up");
@@ -227,6 +248,7 @@ impl YdotoolDriver {
             ScrollDirection::Left => (-amt, 0),
             ScrollDirection::Right => (amt, 0),
         };
+        let _busy = MouseBusyGuard::acquire(&self.killswitch);
         self.move_absolute(x, y).await?;
         tokio::time::sleep(Duration::from_millis(10)).await;
         let dxs = dx.to_string();

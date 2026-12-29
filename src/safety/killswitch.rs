@@ -17,6 +17,7 @@ pub fn default_sentinel_path() -> PathBuf {
 
 pub struct KillSwitch {
     triggered: AtomicBool,
+    mouse_busy: AtomicBool,
     sentinel_path: PathBuf,
     notify: Notify,
     reason: Mutex<Option<String>>,
@@ -30,10 +31,21 @@ impl KillSwitch {
     pub fn with_sentinel_path(sentinel_path: PathBuf) -> Self {
         Self {
             triggered: AtomicBool::new(false),
+            mouse_busy: AtomicBool::new(false),
             sentinel_path,
             notify: Notify::new(),
             reason: Mutex::new(None),
         }
+    }
+
+    /// Mark whether Sky Crash is actively moving/clicking the mouse right now.
+    /// Physical mouse-move abort only triggers while this is `true`.
+    pub fn set_mouse_busy(&self, busy: bool) {
+        self.mouse_busy.store(busy, Ordering::SeqCst);
+    }
+
+    pub fn is_mouse_busy(&self) -> bool {
+        self.mouse_busy.load(Ordering::SeqCst)
     }
 
     pub fn trigger(&self) {
@@ -382,7 +394,9 @@ pub fn spawn_evdev_mouse_watcher(ks: Arc<KillSwitch>) -> (MouseWatcherGuard, usi
                                 )
                             };
                             offset += ev_size;
-                            if detector.feed(idx, ev.type_, ev.code, ev.value, now) {
+                            if detector.feed(idx, ev.type_, ev.code, ev.value, now)
+                                && ks.is_mouse_busy()
+                            {
                                 ks.trigger_with_reason("Stopped: mouse moved");
                                 return;
                             }
