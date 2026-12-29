@@ -17,11 +17,11 @@ use crate::compositor::create_compositor_adapter;
 use crate::config::{expand_tilde, SkyCrashConfig};
 use crate::models::d1_client::D1OmniClient;
 use crate::models::qwen4_client::{asks_about_screen, looks_like_chat_heuristically, Qwen4Client};
-use crate::orchestrator::fsm::{LiveDesktopBackend, Orchestrator, RunOptions};
+use crate::orchestrator::fsm::{LiveDesktopBackend, Orchestrator, RunOptions, RunResult, RunStatus};
 use crate::perception::atspi::AtsPiExtractor;
 use crate::perception::vision::capture_window_vision;
 use crate::safety::confirm::{ConfirmationGate, VoiceConfirmHook};
-use crate::safety::killswitch::KillSwitch;
+use crate::safety::killswitch::{spawn_evdev_mouse_watcher, KillSwitch};
 use crate::telemetry::TraceLogger;
 use crate::ui::layer_hud::{run_native_layer_hud, HudCommand};
 use anyhow::{Context, Result};
@@ -1929,6 +1929,18 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     };
     let extractor = AtsPiExtractor::new(cfg.perception.clone());
     let driver = YdotoolDriver::new(cfg.actuation.clone(), Arc::clone(&ks));
+    let driver_abort = driver.clone();
+    let ks_watch = Arc::clone(&ks);
+    let (_mouse_guard, evdev_count) = spawn_evdev_mouse_watcher(Arc::clone(&ks));
+    if evdev_count > 0 {
+        push_log(
+            &state,
+            "INFO",
+            "SAFETY",
+            format!("Instant mouse-move abort armed on {evdev_count} physical pointer device(s)"),
+        )
+        .await;
+    }
     let desktop = Arc::new(LiveDesktopBackend::new(
         comp,
         extractor,
@@ -1957,16 +1969,38 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     )
     .with_event_tx(state.events_tx.clone());
 
-    match orch
-        .run(
+    let run_res = tokio::select! {
+        biased;
+        _ = ks_watch.notified() => {
+            cancel_active_speech(&state).await;
+            if cfg.actuation.resolved_ydotool_socket().exists() {
+                driver_abort.release_all_modifiers().await;
+            }
+            let reason = ks_watch
+                .reason()
+                .unwrap_or_else(|| "Aborted by kill-switch".to_string());
+            Ok(RunResult {
+                status: RunStatus::Aborted,
+                summary: reason,
+                steps: 0,
+                d1_steps: 0,
+                qwen4_fast_steps: 0,
+                qwen4_smart_steps: 0,
+            })
+        }
+        res = orch.run(
             &req.goal,
             RunOptions {
                 plan_first: req.plan_first,
                 force_vision: req.vision,
                 allow_destructive: req.allow_destructive,
             },
-        )
-        .await
+        ) => res,
+    };
+
+    drop(_mouse_guard);
+
+    match run_res
     {
         Ok(res) => {
             let _ = state.events_tx.send(
@@ -1988,7 +2022,11 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
                 format!("Finished ({:?}): {}", res.status, res.summary),
             )
             .await;
-            speak_reply_if_enabled(&state, &cfg, req.voice, &res.summary).await;
+            if res.status != RunStatus::Aborted {
+                speak_reply_if_enabled(&state, &cfg, req.voice, &res.summary).await;
+            } else {
+                cancel_active_speech(&state).await;
+            }
         }
         Err(e) => {
             push_log(&state, "ERR", "RUN", format!("Run failed: {e:#}")).await;

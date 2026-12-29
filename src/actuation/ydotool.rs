@@ -135,7 +135,13 @@ impl YdotoolDriver {
             }
         }
         // Hyprland-native fallback (no ydotoold / uinput required!)
-        self.run_hypr_movecursor(cx, cy).await
+        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+            return self.run_hypr_movecursor(cx, cy).await;
+        }
+        Err(ActuationError::CommandFailed(format!(
+            "ydotoold socket not found at {} (on KDE/non-Hyprland, run: sudo systemctl enable --now ydotool.service)",
+            self.cfg.resolved_ydotool_socket().display()
+        )))
     }
 
     pub async fn click_xy(

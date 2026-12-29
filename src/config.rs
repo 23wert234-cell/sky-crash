@@ -281,7 +281,18 @@ impl ActuationConfig {
             }
         }
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-        PathBuf::from(runtime_dir).join("ydotool.sock")
+        let candidates = [
+            PathBuf::from(&runtime_dir).join(".ydotool_socket"),
+            PathBuf::from(&runtime_dir).join("ydotool.sock"),
+            PathBuf::from("/tmp/.ydotool_socket"),
+            PathBuf::from("/tmp/ydotool.sock"),
+        ];
+        for cand in &candidates {
+            if cand.exists() {
+                return cand.clone();
+            }
+        }
+        candidates[0].clone()
     }
 }
 
