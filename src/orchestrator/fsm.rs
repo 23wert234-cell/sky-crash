@@ -192,6 +192,22 @@ impl DesktopBackend for LiveDesktopBackend {
                 if let Some(eid) = action.args.get("element_id").and_then(|v| v.as_u64()) {
                     self.driver.click_element(snap, eid as u32, btn, clicks).await?;
                     Ok("OK".to_string())
+                } else if let Some(url) = action.args.get("url").and_then(|v| v.as_str()) {
+                    if (url.starts_with("http://") || url.starts_with("https://"))
+                        && is_browser(&snap.window.app_class)
+                    {
+                        self.driver
+                            .hotkey(&["ctrl".to_string(), "l".to_string()])
+                            .await?;
+                        self.driver
+                            .type_text(url, &snap.window.app_class, None, None, true, true)
+                            .await?;
+                        Ok(format!("NAV {url}"))
+                    } else {
+                        Err(ActuationError::InvalidArgs(
+                            "click requires element_id or (x,y); url only supported in active browser".to_string(),
+                        ))
+                    }
                 } else if let (Some(nx), Some(ny)) = (
                     action.args.get("x").and_then(|v| v.as_i64()),
                     action.args.get("y").and_then(|v| v.as_i64()),
@@ -466,25 +482,17 @@ impl Orchestrator {
             qwen4_smart_steps += 1;
             match plan.strategy {
                 RecoveryStrategy::Complete => {
-                    let diag_lower = plan.diagnosis.to_ascii_lowercase();
-                    let mut saw_own_hud = diag_lower.contains("sky crash")
-                        || diag_lower.contains("dropdown")
-                        || diag_lower.contains("working on it")
-                        || diag_lower.contains("opening it");
+                    let mut saw_own_hud = is_self_hud_diagnosis(&plan.diagnosis);
                     if action_log.is_empty() {
                         let gl = goal.to_ascii_lowercase();
-                        if gl.contains("find ") || gl.contains("click ") || gl.contains("search ") || gl.contains("play ") {
-                            saw_own_hud = true;
-                        }
-                    } else {
-                        let gl = goal.to_ascii_lowercase();
-                        let needs_click_nav = gl.contains("click ") || gl.contains("first video");
-                        let saw_win_change = action_log
+                        if ["find ", "click ", "search ", "play ", "type ", "write "]
                             .iter()
-                            .any(|e| e.diff_summary.contains("win") && e.action_summary.starts_with("click("));
-                        if needs_click_nav && !saw_win_change {
+                            .any(|v| gl.contains(v))
+                        {
                             saw_own_hud = true;
                         }
+                    } else if goal_needs_click_nav(goal) && !has_click_win_change(&action_log) {
+                        saw_own_hud = true;
                     }
                     if !saw_own_hud && done_recheck_allows(goal, &plan.diagnosis) {
                         return Ok(RunResult {
@@ -498,7 +506,7 @@ impl Orchestrator {
                     }
                     append_hint(
                         &mut hints,
-                        "Ignore the Sky Crash HUD overlay at the top of the screen — its text is the command, NOT completion. Click/type in the actual app window.",
+                        "Ignore the Sky Crash HUD/Console overlay — its text is the command/logs, NOT completion. Click/type in the actual app window.",
                     );
                 }
                 RecoveryStrategy::Abort => {
@@ -629,33 +637,20 @@ impl Orchestrator {
             let mut chosen_action: Option<(TierName, ToolCall, f64, LLMUsage)> = None;
 
             // FAST MOTOR: Dexter-1-0.8B full-speed steering + click loop (no artificial FPS cap!).
-            // Moves cursor on Move rows (max 5 consecutive moves) and clicks only when Dexter presses left/right.
+            // Skip Dexter on typing/search goals it cannot type; never let Dexter click the top-center
+            // HUD/tab-close dead-zone; never let Dexter declare RunStatus::Done directly.
             if escalate_reason.is_none() && unchanged_streak < 2 && dexter_move_steps < 5 {
                 if let (Some(ref dx), Some(ref vf)) = (&self.dexter, &pending_vision) {
                     let active_sg = current_active_subgoal(&subgoals);
                     let instr = active_sg
                         .map(|s| s.description.as_str())
                         .unwrap_or(goal);
-                    match dx.predict_action(instr, vf).await {
-                        Ok((DexterDecision::Done { .. }, ms))
-                            if done_recheck_allows(goal, "Done via Dexter") =>
-                        {
-                            return Ok(RunResult {
-                                status: RunStatus::Done,
-                                summary: format!("Done (Dexter {ms}ms)"),
-                                steps: step,
-                                d1_steps: d1_steps + 1,
-                                qwen4_fast_steps,
-                                qwen4_smart_steps,
-                            });
-                        }
-                        Ok((dec, ms)) => {
-                            if let Some(tc) = dx.to_tool_call(&dec, vf) {
-                                if tc.tool == "move_mouse" {
-                                    dexter_move_steps += 1;
-                                } else {
-                                    dexter_move_steps = 0;
-                                }
+                    let typed_already = action_log
+                        .iter()
+                        .any(|e| e.action_summary.starts_with("type_text(") || e.result.starts_with("NAV "));
+                    if dexter_can_handle(instr) || typed_already {
+                        match dx.predict_action(instr, vf).await {
+                            Ok((DexterDecision::Done { .. }, ms)) => {
                                 if let Some(ref tx) = self.event_tx {
                                     let _ = tx.send(
                                         json!({
@@ -663,48 +658,90 @@ impl Orchestrator {
                                             "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
                                             "level": "INFO",
                                             "source": "DEXTER",
-                                            "message": format!("Step {step} Dexter ({ms}ms): {}({})", tc.tool, tc.args)
+                                            "message": format!("Dexter reported done ({ms}ms); verifying via planner")
                                         })
                                         .to_string(),
                                     );
                                 }
-                                d1_steps += 1;
-                                chosen_action = Some((
-                                    TierName::D1Omni,
-                                    tc,
-                                    0.0,
-                                    LLMUsage {
-                                        prompt_tokens: 0,
-                                        cached_tokens: 0,
-                                        completion_tokens: 0,
-                                        latency_ms: ms,
-                                    },
-                                ));
-                            } else if let Some(ref tx) = self.event_tx {
-                                let _ = tx.send(
-                                    json!({
-                                        "type": "log",
-                                        "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
-                                        "level": "WARN",
-                                        "source": "DEXTER",
-                                        "message": format!("Dexter returned low-conf/empty ({ms}ms): {dec:?}")
-                                    })
-                                    .to_string(),
-                                );
+                                if !action_log.is_empty() {
+                                    escalate_reason = Some("DEXTER_DONE_VERIFY".to_string());
+                                    attach_vision = true;
+                                }
                             }
-                        }
-                        Err(e) => {
-                            if let Some(ref tx) = self.event_tx {
-                                let _ = tx.send(
-                                    json!({
-                                        "type": "log",
-                                        "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
-                                        "level": "WARN",
-                                        "source": "DEXTER",
-                                        "message": format!("Dexter step failed, falling back: {e}")
-                                    })
-                                    .to_string(),
-                                );
+                            Ok((dec, ms)) => {
+                                if let Some(tc) = dx.to_tool_call(&dec, vf) {
+                                    if is_in_top_hud_deadzone(&tc) {
+                                        if let Some(ref tx) = self.event_tx {
+                                            let _ = tx.send(
+                                                json!({
+                                                    "type": "log",
+                                                    "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                                    "level": "WARN",
+                                                    "source": "DEXTER",
+                                                    "message": format!("Blocked top-center HUD/tab-close click ({ms}ms): {}({})", tc.tool, tc.args)
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
+                                        escalate_reason = Some("DEXTER_HUD_GUARD".to_string());
+                                        attach_vision = true;
+                                    } else {
+                                        if tc.tool == "move_mouse" {
+                                            dexter_move_steps += 1;
+                                        } else {
+                                            dexter_move_steps = 0;
+                                        }
+                                        if let Some(ref tx) = self.event_tx {
+                                            let _ = tx.send(
+                                                json!({
+                                                    "type": "log",
+                                                    "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                                    "level": "INFO",
+                                                    "source": "DEXTER",
+                                                    "message": format!("Step {step} Dexter ({ms}ms): {}({})", tc.tool, tc.args)
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
+                                        d1_steps += 1;
+                                        chosen_action = Some((
+                                            TierName::D1Omni,
+                                            tc,
+                                            0.0,
+                                            LLMUsage {
+                                                prompt_tokens: 0,
+                                                cached_tokens: 0,
+                                                completion_tokens: 0,
+                                                latency_ms: ms,
+                                            },
+                                        ));
+                                    }
+                                } else if let Some(ref tx) = self.event_tx {
+                                    let _ = tx.send(
+                                        json!({
+                                            "type": "log",
+                                            "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                            "level": "WARN",
+                                            "source": "DEXTER",
+                                            "message": format!("Dexter returned low-conf/empty ({ms}ms): {dec:?}")
+                                        })
+                                        .to_string(),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                if let Some(ref tx) = self.event_tx {
+                                    let _ = tx.send(
+                                        json!({
+                                            "type": "log",
+                                            "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
+                                            "level": "WARN",
+                                            "source": "DEXTER",
+                                            "message": format!("Dexter step failed, falling back: {e}")
+                                        })
+                                        .to_string(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1032,14 +1069,26 @@ impl Orchestrator {
 
                 match plan.strategy {
                     RecoveryStrategy::Complete => {
-                        let diag_lower = plan.diagnosis.to_ascii_lowercase();
-                        let mut saw_own_hud = diag_lower.contains("sky crash")
-                            || diag_lower.contains("dropdown")
-                            || diag_lower.contains("working on it")
-                            || diag_lower.contains("opening it");
+                        let mut saw_own_hud = is_self_hud_diagnosis(&plan.diagnosis);
                         if action_log.is_empty() {
                             let gl = goal.to_ascii_lowercase();
-                            if gl.contains("find ") || gl.contains("click ") || gl.contains("search ") || gl.contains("play ") {
+                            if ["find ", "click ", "search ", "play ", "type ", "write "]
+                                .iter()
+                                .any(|v| gl.contains(v))
+                            {
+                                saw_own_hud = true;
+                            }
+                        } else {
+                            let gl = goal.to_ascii_lowercase();
+                            let needs_type = gl.contains("search ") || gl.contains("find ") || gl.contains("type ");
+                            let did_real_nav = action_log.iter().any(|e| {
+                                !e.result.starts_with("ERR:")
+                                    && (e.action_summary.starts_with("type_text(")
+                                        || e.result.starts_with("NAV "))
+                            });
+                            if needs_type && !did_real_nav {
+                                saw_own_hud = true;
+                            } else if goal_needs_click_nav(goal) && !has_click_win_change(&action_log) {
                                 saw_own_hud = true;
                             }
                         }
@@ -1055,7 +1104,7 @@ impl Orchestrator {
                         }
                         append_hint(
                             &mut hints,
-                            "Ignore the Sky Crash HUD overlay at the top of the screen — its text is the command, NOT completion. Click/type in the actual app window.",
+                            "Ignore the Sky Crash HUD/Console overlay — its text is the command/logs, NOT completion. Click/type in the actual app window.",
                         );
                         pending_vision = None;
                         continue;
@@ -1357,9 +1406,83 @@ fn append_hint(hints: &mut String, note: &str) {
     hints.push_str(note);
 }
 
+/// Returns `true` if a diagnosis text is citing Sky Crash's own HUD/Console/logs
+/// rather than the actual target application.
+pub fn is_self_hud_diagnosis(diag: &str) -> bool {
+    let lower = diag.to_ascii_lowercase();
+    [
+        "sky crash",
+        "dropdown",
+        "working on it",
+        "opening it",
+        "qwen4",
+        "d1omni",
+        "d1-omni",
+        "dexter",
+        "lfm",
+        "perf",
+        "infer=",
+        "tok/s",
+        "cached=",
+        "console",
+        "hud",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok))
+}
+
+/// Returns `true` for short visual click/scroll instructions Dexter-1 can handle directly;
+/// returns `false` for typing/search/navigation tasks that require a text/LLM actor first.
+pub fn dexter_can_handle(instr: &str) -> bool {
+    let lower = instr.to_ascii_lowercase();
+    ![
+        "search ",
+        "type ",
+        "enter ",
+        "write ",
+        "paste ",
+        "fill ",
+        "under ",
+        "navigate ",
+        "filter ",
+        "press ",
+        "models under",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+/// Guard against Dexter clicking inside the top-center Sky Crash HUD pill / browser tab-close strip
+/// (`x` in `[340..660]`, `y <= 55` in `[0..1000]` normalized coordinates).
+pub fn is_in_top_hud_deadzone(tc: &ToolCall) -> bool {
+    if tc.tool != "click" && tc.tool != "move_mouse" {
+        return false;
+    }
+    let (Some(x), Some(y)) = (
+        tc.args.get("x").and_then(|v| v.as_i64()),
+        tc.args.get("y").and_then(|v| v.as_i64()),
+    ) else {
+        return false;
+    };
+    y <= 55 && (340..=660).contains(&x)
+}
+
+fn goal_needs_click_nav(goal: &str) -> bool {
+    let gl = goal.to_ascii_lowercase();
+    gl.contains("click ") || gl.contains("first video")
+}
+
+fn has_click_win_change(action_log: &[ActionLogEntry]) -> bool {
+    action_log.iter().any(|e| {
+        !e.result.starts_with("ERR:")
+            && e.diff_summary.contains("win")
+            && e.action_summary.starts_with("click(")
+    })
+}
+
 fn done_recheck_allows(goal: &str, summary: &str) -> bool {
     let goal_lower = goal.trim_start().to_lowercase();
-    let is_nav_or_find = ["find", "open", "show me", "go to"]
+    let is_nav_or_find = ["search", "find", "open", "show me", "go to", "play", "watch", "click"]
         .iter()
         .any(|prefix| goal_lower.starts_with(prefix));
     if !is_nav_or_find {
@@ -1667,5 +1790,27 @@ mod tests {
             "Summarize this email",
             "Search results summarized"
         ));
+    }
+
+    #[test]
+    fn guards_against_self_hud_dexter_typing_and_top_deadzone() {
+        assert!(is_self_hud_diagnosis("Qwen4Smart is listed"));
+        assert!(is_self_hud_diagnosis("Working on it. shown in HUD"));
+        assert!(!is_self_hud_diagnosis("Video playback started in browser"));
+
+        assert!(!dexter_can_handle("search for models under 3 billion parameters"));
+        assert!(!dexter_can_handle("type hello world"));
+        assert!(dexter_can_handle("Click on Egg Dog"));
+
+        let bad_click = ToolCall {
+            tool: "click".to_string(),
+            args: json!({"x": 511, "y": 24}),
+        };
+        assert!(is_in_top_hud_deadzone(&bad_click));
+        let ok_click = ToolCall {
+            tool: "click".to_string(),
+            args: json!({"x": 320, "y": 420}),
+        };
+        assert!(!is_in_top_hud_deadzone(&ok_click));
     }
 }

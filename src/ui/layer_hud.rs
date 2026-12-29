@@ -317,6 +317,16 @@ impl HudUiState {
     }
 
     fn is_collapsed(&self) -> bool {
+        let is_running = matches!(
+            self.mode,
+            HudVisualMode::RunningD1 | HudVisualMode::RunningFast | HudVisualMode::RunningSmart
+        );
+        if is_running {
+            return !self.pointer_inside
+                && !self.focused
+                && !self.drawer_open
+                && self.confirm_summary.is_none();
+        }
         !self.pointer_inside
             && !self.focused
             && !self.drawer_open
@@ -475,7 +485,9 @@ impl HudUiState {
                 let goal = v.get("goal").and_then(|s| s.as_str()).unwrap_or("");
                 self.mode = HudVisualMode::RunningD1;
                 self.confirm_summary = None;
-                self.drawer_open = true;
+                // Collapse HUD immediately during runs so it never blocks tabs/URL bar or gets clicked!
+                self.drawer_open = false;
+                self.pointer_inside = false;
                 self.status = format!("RUN · {}", truncate_chars(goal, 48));
                 // Yield keyboard focus while automation runs so ydotool types into target app!
                 let _ = wl.set_keyboard_interactivity(KB_INTERACTIVITY_NONE);
