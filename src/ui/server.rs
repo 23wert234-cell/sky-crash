@@ -1775,6 +1775,47 @@ fn try_match_desktop_reflex(goal: &str) -> Option<(&'static str, &'static str, &
     }
 }
 
+/// Split compound requests like `"open gmail and write an email"` or
+/// `"go to youtube.com, then search for rust"` into `(head_open_action, tail_task)`.
+/// Returns `None` when no compound connector is present or either side is empty.
+fn split_compound_command(goal: &str) -> Option<(String, String)> {
+    let trimmed = goal
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?'))
+        .trim();
+    let lower = trimmed.to_lowercase();
+    let connectors = [
+        ", and then ",
+        " and then ",
+        ", then ",
+        " then ",
+        ", and ",
+        " and ",
+        "; ",
+    ];
+    let mut best: Option<(usize, usize)> = None;
+    for conn in connectors {
+        if let Some(pos) = lower.find(conn) {
+            match best {
+                Some((bpos, blen)) if pos < bpos || (pos == bpos && conn.len() > blen) => {
+                    best = Some((pos, conn.len()));
+                }
+                None => {
+                    best = Some((pos, conn.len()));
+                }
+                _ => {}
+            }
+        }
+    }
+    let (pos, len) = best?;
+    let head = trimmed[..pos].trim();
+    let tail = trimmed[pos + len..].trim();
+    if head.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((head.to_string(), tail.to_string()))
+}
+
 async fn ensure_ydotoold_running(state: &UiState, sock: &std::path::Path) {
     if sock.exists() {
         return;
@@ -1831,8 +1872,63 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     let cfg = state.cfg.read().await.clone();
     push_log(&state, "INFO", "RUN", format!("Input: \"{}\"", req.goal)).await;
 
+    // 0. Compound fast-path: when a request asks to open an app/website AND do a follow-up task
+    // (e.g. "open gmail and write an email"), System 1 handles the easy opening step immediately
+    // (< 50 ms, zero LLM), lets the window/tab settle, and hands only the remaining task onward.
+    let mut effective_goal = req.goal.clone();
+    let mut compound_opened = false;
+    if let Some((head, tail)) = split_compound_command(&req.goal) {
+        if let Some((display, bins)) = try_extract_open_app(&head) {
+            if spawn_first_available(bins).is_some() {
+                push_log(
+                    &state,
+                    "INFO",
+                    "FAST",
+                    format!("Opened app {display} first; remaining task: \"{tail}\""),
+                )
+                .await;
+                speak_cue_async(&state, &cfg, req.voice, "Opening it, then working on it.");
+                tokio::select! {
+                    biased;
+                    _ = ks.notified() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(1200)) => {}
+                }
+                effective_goal = tail.clone();
+                compound_opened = true;
+            }
+        }
+        if !compound_opened {
+            if let Some((url, display)) = try_extract_open_url(&head) {
+                let spawn_ok = Command::new("xdg-open")
+                    .arg(&url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .is_ok();
+                if spawn_ok {
+                    push_log(
+                        &state,
+                        "INFO",
+                        "FAST",
+                        format!("Opened {display} ({url}) first; remaining task: \"{tail}\""),
+                    )
+                    .await;
+                    speak_cue_async(&state, &cfg, req.voice, "Opening it, then working on it.");
+                    tokio::select! {
+                        biased;
+                        _ = ks.notified() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(1500)) => {}
+                    }
+                    effective_goal = tail;
+                    compound_opened = true;
+                }
+            }
+        }
+    }
+
     // 0a. Safe system update reflex: opens a visible terminal so the user reviews & enters sudo.
-    if try_is_system_update(&req.goal) {
+    if !compound_opened && try_is_system_update(&effective_goal) {
         if let Some(term) = spawn_system_update_terminal() {
             let reply = format!("Opened {term} to update your system.");
             push_log(&state, "INFO", "FAST", format!("Launched system update in {term}")).await;
@@ -1855,7 +1951,8 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
     }
 
     // 0b. Ultra-fast local app launcher reflex (< 50 ms, zero LLM wait)
-    if let Some((display, bins)) = try_extract_open_app(&req.goal) {
+    if !compound_opened {
+        if let Some((display, bins)) = try_extract_open_app(&effective_goal) {
         if spawn_first_available(bins).is_some() {
             let reply = format!("Opening {display}.");
             push_log(&state, "INFO", "FAST", format!("Launched app: {display} ({bins:?})")).await;
@@ -1874,10 +1971,12 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
             return;
         }
+        }
     }
 
     // 0d. Instant desktop / media / tab reflex (< 50 ms, zero LLM wait)
-    if let Some((reply, program, args)) = try_match_desktop_reflex(&req.goal) {
+    if !compound_opened {
+        if let Some((reply, program, args)) = try_match_desktop_reflex(&effective_goal) {
         let spawn_ok = Command::new(program)
             .args(args)
             .stdin(Stdio::null())
@@ -1908,10 +2007,12 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             speak_reply_if_enabled(&state, &cfg, req.voice, reply).await;
             return;
         }
+        }
     }
 
     // 0c. Ultra-fast direct URL reflex (< 50 ms, zero LLM wait, zero EMPTY_A11Y_TREE error!)
-    if let Some((url, display)) = try_extract_open_url(&req.goal) {
+    if !compound_opened {
+        if let Some((url, display)) = try_extract_open_url(&effective_goal) {
         let spawn_ok = Command::new("xdg-open")
             .arg(&url)
             .stdin(Stdio::null())
@@ -1936,6 +2037,7 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             );
             speak_reply_if_enabled(&state, &cfg, req.voice, &reply).await;
             return;
+        }
         }
     }
 
@@ -1962,18 +2064,18 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
 
     // Smart Intent Routing: greetings, questions, and screen-description queries go directly to
     // conversational Qwen4 (no ydotoold required, no random desktop clicking, no meta-commentary!).
-    let is_chat = if req.plan_first {
+    let is_chat = if compound_opened || req.plan_first {
         false
-    } else if let Some(h) = looks_like_chat_heuristically(&req.goal) {
+    } else if let Some(h) = looks_like_chat_heuristically(&effective_goal) {
         h
     } else {
-        d1.classify_is_chat(&req.goal).await.unwrap_or(false)
+        d1.classify_is_chat(&effective_goal).await.unwrap_or(false)
     };
 
     if is_chat {
         let mut screen_ctx = None;
         let mut screenshot_uri = None;
-        if asks_about_screen(&req.goal) || req.vision {
+        if asks_about_screen(&effective_goal) || req.vision {
             speak_cue_async(&state, &cfg, req.voice, "Checking your screen.");
             if let Ok(comp) = create_compositor_adapter(&cfg) {
                 if let Ok(win) = comp.get_active_window().await {
@@ -2006,11 +2108,11 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             }
         }
         push_log(&state, "INFO", "QWEN4", "Routed to fast conversational chat mode").await;
-        if !(asks_about_screen(&req.goal) || req.vision) {
+        if !(asks_about_screen(&effective_goal) || req.vision) {
             speak_cue_async(&state, &cfg, req.voice, "Let me check.");
         }
         match qwen4
-            .chat_reply(&req.goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
+            .chat_reply(&effective_goal, screen_ctx.as_deref(), screenshot_uri.as_deref())
             .await
         {
             Ok((reply, usage)) => {
@@ -2053,10 +2155,12 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
         return;
     }
 
-    if req.plan_first {
-        speak_cue_async(&state, &cfg, req.voice, "One moment, planning that.");
-    } else {
-        speak_cue_async(&state, &cfg, req.voice, "Working on it.");
+    if !compound_opened {
+        if req.plan_first {
+            speak_cue_async(&state, &cfg, req.voice, "One moment, planning that.");
+        } else {
+            speak_cue_async(&state, &cfg, req.voice, "Working on it.");
+        }
     }
 
     if !cfg.actuation.resolved_ydotool_socket().exists() {
@@ -2147,7 +2251,7 @@ async fn run_goal_for_ui(state: UiState, req: RunRequest) {
             })
         }
         res = orch.run(
-            &req.goal,
+            &effective_goal,
             RunOptions {
                 plan_first: req.plan_first,
                 force_vision: req.vision,
@@ -2288,6 +2392,27 @@ mod tests {
         assert_eq!(try_match_desktop_reflex("close tab").map(|x| x.0), Some("Closed tab."));
         assert_eq!(try_match_desktop_reflex("scroll down").map(|x| x.0), Some("Scrolling down."));
         assert_eq!(try_match_desktop_reflex("tell me a joke"), None);
+    }
+
+    #[test]
+    fn splits_compound_open_and_task_commands() {
+        assert_eq!(
+            split_compound_command("open gmail and write an email"),
+            Some(("open gmail".to_string(), "write an email".to_string()))
+        );
+        assert_eq!(
+            split_compound_command("Open up YouTube dot com, then search for rust."),
+            Some((
+                "Open up YouTube dot com".to_string(),
+                "search for rust".to_string()
+            ))
+        );
+        assert_eq!(
+            split_compound_command("open kitty; run htop"),
+            Some(("open kitty".to_string(), "run htop".to_string()))
+        );
+        assert_eq!(split_compound_command("open gmail"), None);
+        assert_eq!(split_compound_command("open google drive"), None);
     }
 
     #[test]
