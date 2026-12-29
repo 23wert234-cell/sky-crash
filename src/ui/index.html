@@ -269,6 +269,9 @@
     <div class="pill" id="p-asr"><span class="lhs"><span class="dot"></span>Cohere ASR</span><span class="mono" id="m-asr">--</span></div>
     <div class="pill" id="p-tts"><span class="lhs"><span class="dot"></span>Pokka TTS</span><span class="mono" id="m-tts">--</span></div>
     <div class="pill" id="p-ydo"><span class="lhs"><span class="dot"></span>ydotoold</span><span class="mono" id="m-ydo">--</span></div>
+    <div class="pill" id="p-fast"><span class="lhs"><span class="dot"></span>LFM Fast</span><span class="mono" id="m-fast">--</span></div>
+    <div class="pill" id="p-dex"><span class="lhs"><span class="dot"></span>Dexter</span><span class="mono" id="m-dex">--</span></div>
+    <div class="pill" id="p-cdp"><span class="lhs"><span class="dot"></span>CDP</span><span class="mono" id="m-cdp">--</span></div>
   </div>
 </aside>
 
@@ -436,6 +439,30 @@
           </div>
 
           <div class="card" style="background:#0a0a0c;">
+            <div class="card-title">
+              <span>Lane 1 — Fast Model (LFM 1.7B)</span>
+              <label class="toggle-pill" style="margin:0;"><input id="c_fm_en" type="checkbox" /><span>Enabled</span></label>
+            </div>
+            <div class="field"><label>Base URL</label><input id="c_fm_url" type="text" placeholder="http://192.168.4.157:8081/v1" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Model ID</label><input id="c_fm_model" type="text" placeholder="lfm-1.7b" /></div>
+              <div class="field"><label>API Key</label><input id="c_fm_key" type="password" /></div>
+            </div>
+          </div>
+
+          <div class="card" style="background:#0a0a0c;">
+            <div class="card-title">
+              <span>Motor — Dexter-1-0.8B (Click/Drag)</span>
+              <label class="toggle-pill" style="margin:0;"><input id="c_dx_en" type="checkbox" /><span>Enabled</span></label>
+            </div>
+            <div class="field"><label>Base URL</label><input id="c_dx_url" type="text" placeholder="http://192.168.4.137:8040" /></div>
+            <div class="grid-2">
+              <div class="field"><label>Model ID</label><input id="c_dx_model" type="text" placeholder="dexter-1-0.8b" /></div>
+              <div class="field"><label>Min Confidence</label><input id="c_dx_conf" type="number" step="0.05" placeholder="0.45" /></div>
+            </div>
+          </div>
+
+          <div class="card" style="background:#0a0a0c;">
             <div class="card-title"><span>Audio — Cohere ASR &amp; Pokka TTS</span></div>
             <div class="field"><label>ASR Base URL</label><input id="c_asr_url" type="text" /></div>
             <div class="field"><label>ASR Model ID</label><input id="c_asr_model" type="text" /></div>
@@ -537,6 +564,9 @@ async function refreshHealth() {
     setPill('p-asr', 'm-asr', d.asr, d.asr_ms);
     setPill('p-tts', 'm-tts', d.tts, d.tts_ms);
     setPill('p-ydo', 'm-ydo', d.ydotoold);
+    setPill('p-fast', 'm-fast', d.fast_model, d.fast_model_enabled ? undefined : 'OFF');
+    setPill('p-dex', 'm-dex', d.dexter, d.dexter_enabled ? undefined : 'OFF');
+    setPill('p-cdp', 'm-cdp', d.cdp);
   } catch (e) { console.error(e); }
 }
 
@@ -563,6 +593,16 @@ async function loadConfig() {
   document.getElementById('c_q4_key').value = loadedConfig.models.qwen4.api_key;
   document.getElementById('c_q4_fast').value = loadedConfig.models.qwen4.fast_reasoning_effort;
   document.getElementById('c_q4_smart').value = loadedConfig.models.qwen4.smart_reasoning_effort;
+  const fm = loadedConfig.models.fast_model || { enabled: false, base_url: 'http://192.168.4.157:8081/v1', model: 'lfm-1.7b', api_key: 'local-fast' };
+  document.getElementById('c_fm_en').checked = !!fm.enabled;
+  document.getElementById('c_fm_url').value = fm.base_url || 'http://192.168.4.157:8081/v1';
+  document.getElementById('c_fm_model').value = fm.model || 'lfm-1.7b';
+  document.getElementById('c_fm_key').value = fm.api_key || 'local-fast';
+  const dx = loadedConfig.models.dexter || { enabled: false, base_url: 'http://192.168.4.137:8040', model: 'dexter-1-0.8b', min_confidence: 0.45 };
+  document.getElementById('c_dx_en').checked = !!dx.enabled;
+  document.getElementById('c_dx_url').value = dx.base_url || 'http://192.168.4.137:8040';
+  document.getElementById('c_dx_model').value = dx.model || 'dexter-1-0.8b';
+  document.getElementById('c_dx_conf').value = dx.min_confidence ?? 0.45;
   document.getElementById('c_asr_url').value = loadedConfig.audio.asr.base_url;
   document.getElementById('c_asr_model').value = loadedConfig.audio.asr.model;
   document.getElementById('c_tts_url').value = loadedConfig.audio.tts.base_url;
@@ -586,6 +626,16 @@ async function saveConfig() {
   loadedConfig.models.qwen4.api_key = document.getElementById('c_q4_key').value;
   loadedConfig.models.qwen4.fast_reasoning_effort = document.getElementById('c_q4_fast').value;
   loadedConfig.models.qwen4.smart_reasoning_effort = document.getElementById('c_q4_smart').value;
+  if (!loadedConfig.models.fast_model) loadedConfig.models.fast_model = {};
+  loadedConfig.models.fast_model.enabled = document.getElementById('c_fm_en').checked;
+  loadedConfig.models.fast_model.base_url = document.getElementById('c_fm_url').value.trim();
+  loadedConfig.models.fast_model.model = document.getElementById('c_fm_model').value.trim();
+  loadedConfig.models.fast_model.api_key = document.getElementById('c_fm_key').value;
+  if (!loadedConfig.models.dexter) loadedConfig.models.dexter = {};
+  loadedConfig.models.dexter.enabled = document.getElementById('c_dx_en').checked;
+  loadedConfig.models.dexter.base_url = document.getElementById('c_dx_url').value.trim();
+  loadedConfig.models.dexter.model = document.getElementById('c_dx_model').value.trim();
+  loadedConfig.models.dexter.min_confidence = parseFloat(document.getElementById('c_dx_conf').value) || 0.45;
   loadedConfig.audio.asr.base_url = document.getElementById('c_asr_url').value.trim();
   loadedConfig.audio.asr.model = document.getElementById('c_asr_model').value.trim();
   loadedConfig.audio.tts.base_url = document.getElementById('c_tts_url').value.trim();

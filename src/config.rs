@@ -114,9 +114,9 @@ impl Default for FastModelConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            base_url: "http://127.0.0.1:8081/v1".to_string(),
+            base_url: "http://192.168.4.157:8081/v1".to_string(),
             api_key: "local-fast".to_string(),
-            model: "qwen3-1.7b".to_string(),
+            model: "lfm-1.7b".to_string(),
             temperature: 0.0,
             max_tokens: 160,
             timeout_s: 8.0,
@@ -146,12 +146,36 @@ impl FastModelConfig {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DexterConfig {
+    /// Optional Dexter-1-0.8B Vision-Language-Action motor server for direct pixel click/drag/scroll.
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub timeout_s: f64,
+    pub min_confidence: f64,
+}
+
+impl Default for DexterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: "http://192.168.4.137:8040".to_string(),
+            model: "dexter-1-0.8b".to_string(),
+            timeout_s: 4.0,
+            min_confidence: 0.45,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ModelsConfig {
     pub d1_omni: D1OmniConfig,
     pub qwen4: Qwen4Config,
     pub fast_model: FastModelConfig,
+    pub dexter: DexterConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -385,6 +409,7 @@ impl Default for SecurityConfig {
                 "localhost".to_string(),
                 "192.168.4.137".to_string(),
                 "192.168.4.148".to_string(),
+                "192.168.4.157".to_string(),
             ],
             policy: "confirm_high".to_string(),
             confirm_backend: "cli".to_string(),

@@ -1108,11 +1108,21 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
             } else {
                 false
             };
+            let dexter_ok = if cfg.models.dexter.enabled {
+                match crate::models::dexter_client::DexterClient::new(cfg.models.dexter.clone()) {
+                    Ok(dx) => dx.health().await,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
             let resp = json!({
                 "d1_omni": d1_r.0, "d1_ms": d1_r.1,
                 "qwen4": q_r.0, "qwen4_ms": q_r.1,
                 "fast_model": fast_model_ok,
                 "fast_model_enabled": cfg.models.fast_model.enabled,
+                "dexter": dexter_ok,
+                "dexter_enabled": cfg.models.dexter.enabled,
                 "cdp": cdp_ok,
                 "asr": asr_r.0, "asr_ms": asr_r.1,
                 "tts": tts_r.0, "tts_ms": tts_r.1,
