@@ -436,6 +436,7 @@ impl Orchestrator {
         let mut consecutive_s2 = 0usize;
         let mut subgoal_steps = 0usize;
         let mut dexter_move_steps = 0usize;
+        let mut dexter_hud_strikes = 0usize;
 
         let mut snap = self.desktop.perceive("s0000").await?;
         let mut pending_vision: Option<VisionFrame> = None;
@@ -639,7 +640,11 @@ impl Orchestrator {
             // FAST MOTOR: Dexter-1-0.8B full-speed steering + click loop (no artificial FPS cap!).
             // Skip Dexter on typing/search goals it cannot type; never let Dexter click the top-center
             // HUD/tab-close dead-zone; never let Dexter declare RunStatus::Done directly.
-            if escalate_reason.is_none() && unchanged_streak < 2 && dexter_move_steps < 5 {
+            if escalate_reason.is_none()
+                && unchanged_streak < 2
+                && dexter_move_steps < 5
+                && dexter_hud_strikes < 2
+            {
                 if let (Some(ref dx), Some(ref vf)) = (&self.dexter, &pending_vision) {
                     let active_sg = current_active_subgoal(&subgoals);
                     let instr = active_sg
@@ -671,6 +676,7 @@ impl Orchestrator {
                             Ok((dec, ms)) => {
                                 if let Some(tc) = dx.to_tool_call(&dec, vf) {
                                     if is_in_top_hud_deadzone(&tc) {
+                                        dexter_hud_strikes += 1;
                                         if let Some(ref tx) = self.event_tx {
                                             let _ = tx.send(
                                                 json!({
@@ -678,13 +684,12 @@ impl Orchestrator {
                                                     "ts": chrono::Local::now().format("%H:%M:%S").to_string(),
                                                     "level": "WARN",
                                                     "source": "DEXTER",
-                                                    "message": format!("Blocked top-center HUD/tab-close click ({ms}ms): {}({})", tc.tool, tc.args)
+                                                    "message": format!("Blocked top-center HUD/tab-close click (strike {dexter_hud_strikes}/2, {ms}ms): {}({}) — falling through to d1/LFM", tc.tool, tc.args)
                                                 })
                                                 .to_string(),
                                             );
                                         }
-                                        escalate_reason = Some("DEXTER_HUD_GUARD".to_string());
-                                        attach_vision = true;
+                                        // Fall through cleanly to d1-omni / LFM3-Omni instead of tripping the S2 circuit breaker!
                                     } else {
                                         if tc.tool == "move_mouse" {
                                             dexter_move_steps += 1;
