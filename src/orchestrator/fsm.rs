@@ -446,14 +446,31 @@ impl Orchestrator {
             qwen4_smart_steps += 1;
             match plan.strategy {
                 RecoveryStrategy::Complete => {
-                    return Ok(RunResult {
-                        status: RunStatus::Done,
-                        summary: plan.diagnosis,
-                        steps: 0,
-                        d1_steps,
-                        qwen4_fast_steps,
-                        qwen4_smart_steps,
-                    });
+                    let diag_lower = plan.diagnosis.to_ascii_lowercase();
+                    let mut saw_own_hud = diag_lower.contains("sky crash")
+                        || diag_lower.contains("dropdown")
+                        || diag_lower.contains("working on it")
+                        || diag_lower.contains("opening it");
+                    if action_log.is_empty() {
+                        let gl = goal.to_ascii_lowercase();
+                        if gl.contains("find ") || gl.contains("click ") || gl.contains("search ") || gl.contains("play ") {
+                            saw_own_hud = true;
+                        }
+                    }
+                    if !saw_own_hud && done_recheck_allows(goal, &plan.diagnosis) {
+                        return Ok(RunResult {
+                            status: RunStatus::Done,
+                            summary: plan.diagnosis,
+                            steps: 0,
+                            d1_steps,
+                            qwen4_fast_steps,
+                            qwen4_smart_steps,
+                        });
+                    }
+                    append_hint(
+                        &mut hints,
+                        "Ignore the Sky Crash HUD overlay at the top of the screen — its text is the command, NOT completion. Click/type in the actual app window.",
+                    );
                 }
                 RecoveryStrategy::Abort => {
                     return Ok(RunResult {
@@ -981,14 +998,33 @@ impl Orchestrator {
 
                 match plan.strategy {
                     RecoveryStrategy::Complete => {
-                        return Ok(RunResult {
-                            status: RunStatus::Done,
-                            summary: plan.diagnosis,
-                            steps: step,
-                            d1_steps,
-                            qwen4_fast_steps,
-                            qwen4_smart_steps,
-                        });
+                        let diag_lower = plan.diagnosis.to_ascii_lowercase();
+                        let mut saw_own_hud = diag_lower.contains("sky crash")
+                            || diag_lower.contains("dropdown")
+                            || diag_lower.contains("working on it")
+                            || diag_lower.contains("opening it");
+                        if action_log.is_empty() {
+                            let gl = goal.to_ascii_lowercase();
+                            if gl.contains("find ") || gl.contains("click ") || gl.contains("search ") || gl.contains("play ") {
+                                saw_own_hud = true;
+                            }
+                        }
+                        if !saw_own_hud && done_recheck_allows(goal, &plan.diagnosis) {
+                            return Ok(RunResult {
+                                status: RunStatus::Done,
+                                summary: plan.diagnosis,
+                                steps: step,
+                                d1_steps,
+                                qwen4_fast_steps,
+                                qwen4_smart_steps,
+                            });
+                        }
+                        append_hint(
+                            &mut hints,
+                            "Ignore the Sky Crash HUD overlay at the top of the screen — its text is the command, NOT completion. Click/type in the actual app window.",
+                        );
+                        pending_vision = None;
+                        continue;
                     }
                     RecoveryStrategy::Abort => {
                         return Ok(RunResult {
