@@ -272,27 +272,42 @@ impl Default for ActuationConfig {
 
 impl ActuationConfig {
     pub fn resolved_ydotool_socket(&self) -> PathBuf {
-        if !self.ydotool_socket.is_empty() {
-            return expand_tilde(&self.ydotool_socket);
+        let configured = (!self.ydotool_socket.is_empty()).then(|| expand_tilde(&self.ydotool_socket));
+        if let Some(ref p) = configured {
+            if p.exists() {
+                return p.clone();
+            }
         }
-        if let Ok(env_sock) = std::env::var("YDOTOOL_SOCKET") {
-            if !env_sock.is_empty() {
-                return PathBuf::from(env_sock);
+        let env_sock = std::env::var("YDOTOOL_SOCKET")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        if let Some(ref p) = env_sock {
+            if p.exists() {
+                return p.clone();
             }
         }
         let runtime_dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".to_string());
-        let candidates = [
+        let mut candidates = vec![
             PathBuf::from(&runtime_dir).join(".ydotool_socket"),
             PathBuf::from(&runtime_dir).join("ydotool.sock"),
             PathBuf::from("/tmp/.ydotool_socket"),
             PathBuf::from("/tmp/ydotool.sock"),
         ];
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::getuid() };
+            candidates.push(PathBuf::from(format!("/run/user/{uid}/.ydotool_socket")));
+            candidates.push(PathBuf::from(format!("/run/user/{uid}/ydotool.sock")));
+        }
         for cand in &candidates {
             if cand.exists() {
                 return cand.clone();
             }
         }
-        candidates[0].clone()
+        configured
+            .or(env_sock)
+            .unwrap_or_else(|| candidates[0].clone())
     }
 }
 

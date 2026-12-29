@@ -1043,13 +1043,19 @@ async fn handle_connection(mut stream: TcpStream, state: UiState) -> Result<()> 
                 async { let s = Instant::now(); (asr.health().await, s.elapsed().as_millis() as u64) },
                 async { let s = Instant::now(); (tts.health().await, s.elapsed().as_millis() as u64) },
             );
-            let ydo_ok = cfg.actuation.resolved_ydotool_socket().exists();
+            let mut ydo_sock = cfg.actuation.resolved_ydotool_socket();
+            if !ydo_sock.exists() {
+                ensure_ydotoold_running(&state, &ydo_sock).await;
+                ydo_sock = cfg.actuation.resolved_ydotool_socket();
+            }
+            let ydo_ok = ydo_sock.exists();
             let resp = json!({
                 "d1_omni": d1_r.0, "d1_ms": d1_r.1,
                 "qwen4": q_r.0, "qwen4_ms": q_r.1,
                 "asr": asr_r.0, "asr_ms": asr_r.1,
                 "tts": tts_r.0, "tts_ms": tts_r.1,
                 "ydotoold": ydo_ok,
+                "ydotool_socket": ydo_sock.display().to_string(),
                 "total_ms": t0.elapsed().as_millis() as u64
             });
             send_json(&mut stream, "200 OK", &resp).await?;
