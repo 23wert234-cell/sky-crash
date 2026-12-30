@@ -77,8 +77,31 @@ impl Hypr {
         Ok((x.trim().parse()?, y.trim().parse()?))
     }
 
-    pub fn close_window(&self) -> Result<()> {
-        self.run("hl.dsp.window.close()", "killactive")
+    /// Closes the focused window, or every window whose class fits `names`. None when nothing fits,
+    /// otherwise whether they are really gone.
+    pub fn close(&self, names: Option<&[String]>) -> Result<Option<bool>> {
+        let addrs = |v: &Value| -> Vec<String> {
+            let one = |c: &Value| c["address"].as_str().filter(|a| a.len() > 3).map(String::from);
+            match names {
+                None => one(v).into_iter().collect(),
+                Some(n) => v.as_array().into_iter().flatten().filter(|c| crate::desk::same_app(n, c["class"].as_str().unwrap_or(""), c["title"].as_str().unwrap_or(""))).filter_map(one).collect(),
+            }
+        };
+        let hit = addrs(&self.json(if names.is_some() { "clients" } else { "activewindow" })?);
+        if hit.is_empty() {
+            return Ok(None);
+        }
+        for a in &hit {
+            self.run(&format!("hl.dsp.window.close({{ window = \"address:{a}\" }})"), &format!("closewindow address:{a}"))?;
+        }
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(60));
+            let now = self.json("clients")?;
+            if !now.as_array().into_iter().flatten().any(|c| hit.iter().any(|h| c["address"] == h.as_str())) {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
     }
     pub fn fullscreen(&self) -> Result<()> {
         self.run("hl.dsp.window.fullscreen()", "fullscreen 0")

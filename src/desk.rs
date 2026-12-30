@@ -87,6 +87,20 @@ impl Shot {
     }
 }
 
+/// Whether a window belongs to the app someone named. Titles count only for programs that do not
+/// put other people's words there: a browser showing "Spotify" is still the browser.
+pub fn same_app(names: &[String], class: &str, title: &str) -> bool {
+    let (class, title) = (class.to_lowercase(), title.to_lowercase());
+    let last = class.rsplit('.').next().unwrap_or("");
+    let shows_pages = ["firefox", "chrom", "brave", "zen", "librewolf", "vivaldi", "edge", "opera", "term", "kitty", "foot", "konsole", "alacritty", "ghostty", "code", "edit", "kate"]
+        .iter()
+        .any(|b| class.contains(b));
+    names.iter().map(|n| n.to_lowercase()).filter(|n| n.len() > 2).any(|n| {
+        let words = |s: &str| format!(" {} ", crate::apps::clean(s)).contains(&format!(" {} ", crate::apps::clean(&n)));
+        class == n || last == n || words(&class) || (!shows_pages && words(&title))
+    })
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Window {
     pub class: String,
@@ -305,18 +319,36 @@ impl Desk {
         Ok(true)
     }
 
-    pub fn close_window(&self) -> Result<()> {
+    /// Closes the focused window, or every window of an app. None when there is no such window,
+    /// otherwise whether they are really gone: an app may ask about unsaved work first.
+    pub fn close(&self, names: Option<&[String]>) -> Result<Option<bool>> {
         if let Some(h) = &self.hypr {
-            return h.close_window();
+            return h.close(names);
         }
-        let mut wl = self.wl();
-        wl.sync()?;
-        match wl.st.wins.iter().find(|w| w.active) {
-            Some(w) => w.wl.close(),
-            None if self.kind == Kind::Kde => bail!("no window is focused"),
-            None => bail!("closing windows needs Hyprland or KDE"),
+        if self.kind != Kind::Kde {
+            bail!("closing windows needs Hyprland or KDE");
         }
-        wl.sync()
+        let fits = |w: &KWindow| names.map_or(w.active, |n| same_app(n, &w.app, &w.title));
+        let ids: Vec<_> = {
+            let mut wl = self.wl();
+            wl.sync()?;
+            let hit: Vec<_> = wl.st.wins.iter().filter(|w| fits(w)).map(|w| w.wl.clone()).collect();
+            hit.iter().for_each(|w| w.close());
+            wl.sync()?;
+            hit
+        };
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            let mut wl = self.wl();
+            wl.sync()?;
+            if !wl.st.wins.iter().any(|w| ids.contains(&w.wl)) {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
     }
 
     /// The real cursor position, where the desktop can tell us.

@@ -16,6 +16,11 @@ pub fn norm(s: &str) -> String {
     let mut t = s.trim_end_matches(['.', '!', '?']);
     loop {
         let before = t;
+        for (p, to) in [("open up ", "open "), ("fire up ", "open "), ("boot up ", "open "), ("pull up ", "open "), ("start up ", "start ")] {
+            if let Some(rest) = t.strip_prefix(p) {
+                return norm(&format!("{to}{rest}"));
+            }
+        }
         for p in ["please ", "hey ", "ok ", "okay ", "now ", "can you ", "could you ", "computer "] {
             t = t.strip_prefix(p).unwrap_or(t);
         }
@@ -65,13 +70,55 @@ pub fn parse(said: &str, apps: &Apps, cfg: &Config) -> Option<Vec<Step>> {
     if let Some(s) = one(said, apps, cfg) {
         return Some(vec![s]);
     }
-    static SPLIT: OnceLock<Regex> = OnceLock::new();
-    let re = SPLIT.get_or_init(|| Regex::new(r"(?i),?\s+(?:and then|then|and)\s+|,\s+").expect("valid"));
-    let parts: Vec<&str> = re.split(said).collect();
+    let parts = split(said);
     if !(2..=6).contains(&parts.len()) {
         return None;
     }
     parts.iter().map(|p| one(p, apps, cfg)).collect()
+}
+
+/// Opening it is only the start: a game has to be running before "play tetris" is done.
+pub fn wants_running(said: &str, steps: &[Step]) -> bool {
+    let n = norm(said);
+    match steps {
+        [Step::Open(_)] => n.starts_with("play "),
+        [Step::Goto(u)] => u.contains("%5C"),
+        _ => false,
+    }
+}
+
+/// What is left after opening something is only to get it going: "open minecraft and launch the game".
+pub fn only_start(said: &str) -> bool {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"^(launch|start|run|play|open|begin)( (the|my|a))?( (game|it|app|program|new game))?$").expect("valid"));
+    split(said).last().is_some_and(|p| re.is_match(&norm(p)))
+}
+
+/// The first parts that need no model, and what is left: "open minecraft" | "launch the game".
+pub fn head(said: &str, apps: &Apps, cfg: &Config) -> (Vec<Step>, bool) {
+    let mut steps = vec![];
+    for p in split(said) {
+        // Only things that can be done blind. A click belongs to the rest of the task.
+        match one(p, apps, cfg) {
+            Some(s @ (Step::Open(_) | Step::Goto(_) | Step::Focus(_) | Step::Desktop(_))) => steps.push(s),
+            _ => return (steps, true),
+        }
+    }
+    (steps, false)
+}
+
+fn split(said: &str) -> Vec<&str> {
+    static SPLIT: OnceLock<Regex> = OnceLock::new();
+    let re = SPLIT.get_or_init(|| Regex::new(r"(?i),?\s+(?:and then|then|and)\s+|,\s+").expect("valid"));
+    re.split(said.trim().trim_end_matches(['.', '!'])).map(str::trim).collect()
+}
+
+/// Whether this reads like a task of several steps rather than one thing to click.
+pub fn is_task(said: &str) -> bool {
+    let n = norm(said);
+    let first = n.split(' ').next().unwrap_or("");
+    let big = ["find", "play", "watch", "book", "order", "join", "install", "download", "set", "create", "make", "write", "send", "launch", "start", "listen", "change", "organize", "compare", "check"];
+    big.contains(&first) || split(said).len() > 1 || n.split(' ').count() > 9
 }
 
 /// Splits "open the filters, tick gluten free and apply" into its parts, so the planner gets one
@@ -82,9 +129,7 @@ pub fn parts(said: &str) -> Option<Vec<String>> {
         "add", "remove", "go", "scroll", "save", "close", "send", "turn", "play", "pause", "copy", "paste", "switch", "set", "enable",
         "disable", "submit", "start", "launch", "show", "hide", "expand", "zoom", "refresh", "delete", "put", "drag", "confirm",
     ];
-    static SPLIT: OnceLock<Regex> = OnceLock::new();
-    let re = SPLIT.get_or_init(|| Regex::new(r"(?i),?\s+(?:and then|then|and)\s+|,\s+").expect("valid"));
-    let v: Vec<String> = re.split(said.trim().trim_end_matches(['.', '!'])).map(|p| p.trim().to_string()).collect();
+    let v: Vec<String> = split(said).into_iter().map(String::from).collect();
     // "it" and friends only make sense together with the part before.
     let alone = |p: &str| {
         let n = norm(p);
@@ -122,10 +167,7 @@ const KEYS: &[(&[&str], &str)] = &[
 const RUN: &[(&[&str], &str)] = &[
     (&["volume up", "turn it up", "louder", "turn up the volume", "turn the volume up"], "wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ 10%+"),
     (&["volume down", "turn it down", "quieter", "turn down the volume", "turn the volume down"], "wpctl set-volume @DEFAULT_AUDIO_SINK@ 10%-"),
-    (&["mute", "unmute", "mute the sound", "toggle mute"], "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
-    (&["pause", "play", "pause the music", "play the music", "pause music", "play music", "resume"], "playerctl play-pause"),
-    (&["next song", "next track", "skip", "skip this song", "play the next song"], "playerctl next"),
-    (&["previous song", "previous track", "last song"], "playerctl previous"),
+    (&["mute", "unmute", "mute the sound", "toggle mute", "mute the video", "mute this video", "unmute the video", "mute the music"], "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle"),
     (&["lock the screen", "lock screen", "lock my computer", "lock the computer"], "loginctl lock-session"),
 ];
 
@@ -140,7 +182,7 @@ fn one(raw: &str, apps: &Apps, cfg: &Config) -> Option<Step> {
         return Some(Step::Run(r.1.into()));
     }
     match s {
-        "close window" | "close this window" | "close the window" | "close this" | "close it" => return Some(Step::CloseWindow),
+        "close window" | "close this window" | "close the window" | "close this" | "close it" | "quit" | "quit it" | "exit" => return Some(Step::CloseWindow),
         "fullscreen" | "full screen" | "make it fullscreen" | "exit fullscreen" | "toggle fullscreen" => {
             return Some(Step::Desktop(Desktop::Fullscreen))
         }
@@ -152,6 +194,26 @@ fn one(raw: &str, apps: &Apps, cfg: &Config) -> Option<Step> {
         "next workspace" => return Some(Step::Desktop(Desktop::Workspace("e+1".into()))),
         "previous workspace" | "last workspace" => return Some(Step::Desktop(Desktop::Workspace("e-1".into()))),
         _ => {}
+    }
+    if let Some(m) = media(s) {
+        return Some(Step::Media(m));
+    }
+    if let Some(a) = after(&["close ", "quit ", "exit ", "kill "]) {
+        let a = ["the ", "this ", "my ", "out of "].iter().fold(a, |a, p| a.strip_prefix(p).unwrap_or(a));
+        if crate::apps::VAGUE.contains(&a) && a != "video" && a != "page" {
+            return Some(Step::CloseWindow);
+        }
+        let a = [" app", " window", " windows", " application", " game"].iter().fold(a, |a, p| a.strip_suffix(p).unwrap_or(a));
+        // Parts of a window are for the planner; whole apps are closed directly.
+        const PARTS: &[&str] = &[
+            "tab", "tabs", "popup", "menu", "dialog", "banner", "panel", "sidebar", "notification", "ad", "cookie", "file", "document",
+            "video", "page", "cart", "chat", "box", "message", "up", "everything", "all", "drawer", "overlay", "filters",
+        ];
+        let w: Vec<&str> = a.split(' ').collect();
+        if let Some(app) = apps.find(a) {
+            return Some(Step::CloseApp(app.name.clone()));
+        }
+        return (w.len() <= 3 && !w.iter().any(|w| PARTS.contains(w) || ["and", "then"].contains(w))).then(|| Step::CloseApp(a.into()));
     }
     if let Some(n) = after(&["go to workspace ", "switch to workspace ", "open workspace ", "workspace "]) {
         return number(n).map(|n| Step::Desktop(Desktop::Workspace(n)));
@@ -183,9 +245,16 @@ fn one(raw: &str, apps: &Apps, cfg: &Config) -> Option<Step> {
             return Some(Step::Goto(u));
         }
     }
-    if let Some(a) = after(&["open ", "launch ", "start ", "run "]) {
-        if let Some(app) = apps.find(a) {
+    if let Some(a) = after(&["open ", "launch ", "start ", "run ", "play "]) {
+        if let Some(app) = apps.find(a).filter(|_| !s.starts_with("play ")) {
             return Some(Step::Open(app.name.clone()));
+        }
+        if let Some(g) = game(a) {
+            // An installed one is better than a website.
+            return Some(apps.find(g).map_or_else(|| Step::Goto(first_result(&format!("play {g} online"))), |a| Step::Open(a.name.clone())));
+        }
+        if s.starts_with("play ") {
+            return apps.find(a).filter(|a| a.is_game()).map(|a| Step::Open(a.name.clone()));
         }
         return site(a).map(|u| Step::Goto(u.into()));
     }
@@ -194,6 +263,45 @@ fn one(raw: &str, apps: &Apps, cfg: &Config) -> Option<Step> {
         return apps.find(w).map(|a| Step::Focus(a.name.clone()));
     }
     mouse(s, raw)
+}
+
+/// "Pause this video", "resume the music", "next song", and pressing the button for it.
+fn media(s: &str) -> Option<&'static str> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"^(?:(?:click|press|hit|tap) (?:on )?(?:the )?)?(pause|unpause|resume|play|stop|next|previous|last|skip)(?: (?:the |this |my )?(?:next |previous |last )?(?:video|movie|film|show|episode|music|song|track|podcast|playback|audio))?(?: button)?$")
+            .expect("valid")
+    });
+    let verb = re.captures(s)?.get(1)?.as_str();
+    let has = |w: &str| s.split(' ').any(|x| x == w);
+    // "Next" alone may be a button on a form, and "skip" one on an ad.
+    let named = ["video", "movie", "film", "show", "episode", "music", "song", "track", "podcast", "playback", "audio"].iter().any(|w| has(w));
+    Some(match verb {
+        _ if named && has("next") => "Next",
+        _ if named && (has("previous") || has("last")) => "Previous",
+        "skip" if named => "Next",
+        "pause" => "Pause",
+        "stop" if named => "Pause",
+        "play" | "resume" | "unpause" => "Play",
+        _ => return None,
+    })
+}
+
+/// Games people play in a browser, however they put it: "a game of chess", "the tetris game".
+fn game(s: &str) -> Option<&str> {
+    const GAMES: &[&str] = &[
+        "tetris", "chess", "2048", "snake", "minesweeper", "solitaire", "sudoku", "wordle", "pacman", "pac man", "pac-man", "checkers",
+        "pong", "breakout", "asteroids", "space invaders", "tic tac toe", "connect four", "flappy bird", "crossy road", "mahjong", "geoguessr",
+        "slither.io", "agar.io", "krunker", "crossword", "hangman", "blackjack", "spider solitaire", "bubble shooter", "doodle jump",
+    ];
+    let s = ["a ", "the ", "some ", "game of ", "me "].iter().fold(s, |s, p| s.strip_prefix(p).unwrap_or(s));
+    let s = [" game", " online", " in the browser", " in my browser"].iter().fold(s, |s, p| s.strip_suffix(p).unwrap_or(s));
+    GAMES.contains(&s).then_some(s)
+}
+
+/// Straight to the first real search result, past the results page and its ads.
+pub fn first_result(q: &str) -> String {
+    format!("https://duckduckgo.com/?q=%5C{}", encode(q))
 }
 
 /// "click on the filters button" becomes `Click the "filters" button`, the form Dexter-1 knows.
@@ -295,6 +403,39 @@ mod tests {
         is("scroll down", "scroll down");
         is("Type Hello World.", "write \"Hello World.\"");
         is("open wikipedia", "goto wikipedia.org");
+    }
+
+    #[test]
+    fn media_apps_and_games() {
+        for s in ["Pause this video.", "pause the video", "Click pause", "press the pause button", "stop the music", "pause"] {
+            is(s, "pause the media");
+        }
+        is("resume the video", "play the media");
+        is("play the next song", "next the media");
+        is("skip this song", "next the media");
+        is("Close Firefox.", "close Firefox");
+        is("quit the terminal", "close kitty");
+        is("close the app", "close window");
+        is("exit the game", "close window");
+        is("close spotify", "close spotify");
+        is("open up firefox", "open Firefox");
+        is("Open up Tetris.", "goto https://duckduckgo.com/?q=%5Cplay+tetris+online");
+        is("play a game of chess", "goto https://duckduckgo.com/?q=%5Cplay+chess+online");
+        for s in ["close the popup", "close the cookie banner", "skip", "play despacito on youtube", "launch the game", "open the game"] {
+            assert_eq!(p(s), None, "{s}");
+        }
+    }
+
+    #[test]
+    fn tasks_start_with_what_is_certain() {
+        let (a, c) = (sample(), Config::default());
+        let (steps, more) = head("open firefox and find me a cheap flight", &a, &c);
+        assert_eq!((steps, more), (vec![Step::Open("Firefox".into())], true));
+        assert_eq!(head("click Save and close it", &a, &c), (vec![], true));
+        assert!(wants_running("open tetris", &parse("open tetris", &a, &c).unwrap()));
+        assert!(!wants_running("open firefox", &parse("open firefox", &a, &c).unwrap()));
+        assert!(only_start("open minecraft and launch the game") && !only_start("open minecraft and join my server"));
+        assert!(is_task("find a video about canoes") && !is_task("click the red button"));
     }
 
     #[test]

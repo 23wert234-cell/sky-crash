@@ -500,6 +500,11 @@ pub fn doctor() -> Result<()> {
     for (n, u) in [("planner", &cfg.planner.url), ("dexter", &cfg.dexter.url), ("voice input", &cfg.asr.url), ("speech", &cfg.speech.url)] {
         line(net::healthy(u), n, u.clone());
     }
+    // Optional, so its absence is not a fault.
+    if !cfg.agent.url.is_empty() {
+        let state = if net::healthy(&cfg.agent.url) { "" } else { " (not running; long tasks use the planner alone)" };
+        line(true, "task model", format!("{}{state}", cfg.agent.url));
+    }
     let has = |t: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(t).is_file()));
     for (what, tools) in [("microphone", ["pw-record", "parec", "arecord"]), ("speaker", ["pw-play", "paplay", "aplay"])] {
         let t = tools.iter().find(|t| has(t));
@@ -546,7 +551,7 @@ pub fn bench() -> Result<()> {
     })?;
     time("command round trip to the daemon", 30, &mut || send("status", true).map(|_| ()))?;
     let p = crate::planner::Planner::new(cfg.planner.clone());
-    let ask = crate::planner::Ask { goal: "scroll down in this window", window: "", done: &[], apps: &[], jpeg: &jpeg, must_act: false };
+    let ask = crate::planner::Ask { goal: "scroll down in this window", window: "", done: &[], apps: &[], jpeg: &jpeg, must_act: false, answer: false };
     p.warm(&jpeg)?;
     time("planner, first step", 5, &mut || p.plan(&ask, &|| false, &mut |_| false))?;
     let mut d = crate::dexter::Dexter::new(cfg.dexter.clone());

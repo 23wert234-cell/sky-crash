@@ -1,5 +1,6 @@
 //! Runs one command from words to finished.
 
+use crate::agent::{Act, Agent, Turn};
 use crate::apps::{spawn, Apps};
 use crate::audio::Voice;
 use crate::config::Config;
@@ -31,6 +32,7 @@ pub struct Engine {
     pub planner: Planner,
     desk: RwLock<Arc<Desk>>,
     dexter: Mutex<Dexter>,
+    agent: Agent,
     scaler: Mutex<Scaler>,
     apps: RwLock<Apps>,
     /// Where a pending question wants its answer.
@@ -48,6 +50,9 @@ pub struct Report {
     /// Time until the first action started.
     pub first_action: f64,
     pub plans: usize,
+    /// Said aloud when it worked.
+    #[serde(skip)]
+    pub say: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -63,6 +68,16 @@ impl std::fmt::Display for Halt {
     }
 }
 impl std::error::Error for Halt {}
+
+/// There was nothing to do it to directly, so it has to be done on the screen.
+#[derive(Debug)]
+struct Elsewhere;
+impl std::fmt::Display for Elsewhere {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("nothing is playing that I can control")
+    }
+}
+impl std::error::Error for Elsewhere {}
 
 struct Hands<'a> {
     e: &'a Engine,
@@ -134,6 +149,7 @@ impl Engine {
     pub fn new(cfg: Config, desk: Desk, hud: Hud, voice: Voice) -> Self {
         Self {
             planner: Planner::new(cfg.planner.clone()),
+            agent: Agent::new(cfg.agent.clone()),
             dexter: Mutex::new(Dexter::new(cfg.dexter.clone())),
             scaler: Mutex::new(Scaler::new()),
             apps: RwLock::new(Apps::load()),
@@ -186,6 +202,10 @@ impl Engine {
             let shot = self.shot()?;
             let jpeg = lock(&self.scaler).planner(&shot, self.cfg.planner.image_width)?;
             self.planner.warm(&jpeg)?;
+            // Dexter-1 only draws drags now, and needs no head start for those.
+            if self.cfg.planner.click {
+                return Ok(());
+            }
             halted(late)?;
             let desk = self.desk();
             let win = desk.active_window();
@@ -223,17 +243,63 @@ impl Engine {
             let quick = shortcut.and_then(reflex::shortcut_steps).or_else(|| reflex::parse(goal, &apps, &self.cfg));
             if let Some(steps) = quick {
                 r.first_action = t0.elapsed().as_secs_f64();
+                let rest = shortcut.is_none() && reflex::wants_running(goal, &steps);
                 let last = steps.len();
                 for (i, s) in steps.iter().enumerate() {
                     halted(stop)?;
                     self.hud.show(Mode::Acting, &title, &s.show());
                     // The user's own shortcuts were approved when they wrote them.
-                    self.perform(s, goal, &apps, stop, shortcut.is_some(), i + 1 < last)?;
+                    match self.perform(s, goal, &apps, stop, shortcut.is_some(), rest || i + 1 < last) {
+                        Err(e) if last == 1 && e.downcast_ref::<Elsewhere>().is_some() => {
+                            // No player answers, so press its button on the screen.
+                            let what = format!("Click the \"{}\" button of the player", if matches!(s, Step::Media("Pause")) { "Pause" } else { "Play" });
+                            if !matches!(s, Step::Media("Pause" | "Play")) {
+                                return Err(e);
+                            }
+                            self.point(&what, Gesture::Click, self.desk().active_window(), stop)?;
+                            r.steps.push(Step::Mouse(Gesture::Click, what).show());
+                            r.say = s.spoken();
+                        }
+                        done => {
+                            done?;
+                            r.steps.push(s.show());
+                            r.say = s.spoken();
+                        }
+                    }
+                }
+                if !rest {
+                    return Ok("Done".into());
+                }
+                return self.press_play(goal, &title, &apps, stop, &mut r);
+            }
+            r.say = Some("Done".into());
+            if is_question(goal) && r.steps.is_empty() {
+                return self.pursue(goal, &title, &apps, stop, &mut r, t0);
+            }
+            if r.steps.is_empty() {
+                let (steps, more) = reflex::head(goal, &apps, &self.cfg);
+                for s in steps.iter().filter(|_| more) {
+                    halted(stop)?;
+                    self.hud.show(Mode::Acting, &title, &s.show());
+                    self.perform(s, goal, &apps, stop, false, true)?;
                     r.steps.push(s.show());
                 }
-                return Ok("Done".into());
             }
-            let Some(parts) = reflex::parts(goal) else { return self.pursue(goal, &title, &apps, stop, &mut r, t0) };
+            if !r.steps.is_empty() && reflex::only_start(goal) {
+                return self.press_play(goal, &title, &apps, stop, &mut r);
+            }
+            // Something was started, or it is plainly a task: see it through on the screen.
+            let parts = reflex::parts(goal);
+            if (!r.steps.is_empty() || (parts.is_none() && reflex::is_task(goal))) && self.agent.ready() {
+                return self.work(goal, &title, &apps, stop, &mut r);
+            }
+            let Some(parts) = parts.filter(|_| r.steps.is_empty()) else {
+                return match self.pursue(goal, &title, &apps, stop, &mut r, t0) {
+                    // The planner is stuck; the larger model may still know the way.
+                    Err(e) if e.downcast_ref::<Halt>().is_none() && self.agent.ready() => self.work(goal, &title, &apps, stop, &mut r),
+                    done => done,
+                };
+            };
             let mut last = String::new();
             for (i, part) in parts.iter().enumerate() {
                 halted(stop)?;
@@ -252,7 +318,10 @@ impl Engine {
                     }
                     r.plans += own.plans;
                     r.steps.append(&mut own.steps);
-                    last = done?;
+                    match done {
+                        Err(e) if e.downcast_ref::<Halt>().is_none() && self.agent.ready() => return self.work(goal, &title, &apps, stop, &mut r),
+                        done => last = done?,
+                    }
                     if i + 1 < parts.len() {
                         self.settle(stop)?;
                     }
@@ -265,9 +334,11 @@ impl Engine {
         match result {
             Ok(text) => {
                 self.hud.show(Mode::Done, &text, &title);
-                let finished = text == "Done";
-                if !finished || self.voice.mode() == crate::config::SpeechMode::Full {
-                    self.voice.say(&text);
+                match r.say.take() {
+                    _ if text != "Done" => self.voice.say(&text),
+                    Some(s) => self.voice.say(&s),
+                    None if self.voice.mode() == crate::config::SpeechMode::Full => self.voice.say(&text),
+                    None => {}
                 }
                 (r.ok, r.text) = (true, text);
             }
@@ -298,7 +369,7 @@ impl Engine {
     /// Looks, plans, acts, and looks again until the planner says it is finished.
     fn pursue(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report, t0: Instant) -> Result<String> {
         let names = apps.mentioned(goal);
-        let (mut unchanged, mut must_act) = (0, false);
+        let (mut unchanged, mut must_act, mut first) = (0, false, true);
         for _ in 0..self.cfg.planner.max_looks {
             halted(stop)?;
             self.hud.show(Mode::Thinking, title, r.steps.last().map(String::as_str).unwrap_or(""));
@@ -316,6 +387,8 @@ impl Engine {
             let past = r.steps.clone();
             let mut end = None;
             let known = r.steps.len();
+            let answer = first && is_question(goal);
+            first = false;
             // The plan streams in on its own thread, so a later step never waits for text
             // that arrived while an earlier one was being carried out.
             std::thread::scope(|scope| -> Result<()> {
@@ -324,7 +397,7 @@ impl Engine {
                 let quit = over.clone();
                 let (past, names, jpeg) = (&past, &names, &jpeg);
                 scope.spawn(move || {
-                    let ask = Ask { goal, window: &window, done: past, apps: names, jpeg, must_act };
+                    let ask = Ask { goal, window: &window, done: past, apps: names, jpeg, must_act, answer };
                     let stopped = || stop.load(Ordering::SeqCst) || quit.load(Ordering::SeqCst);
                     if let Err(e) = self.planner.plan(&ask, &stopped, &mut |s| tx.send(Ok(s)).is_ok()) {
                         let _ = tx.send(Err(e));
@@ -358,6 +431,9 @@ impl Engine {
             match end {
                 Some(Step::Done) => return Ok("Done".into()),
                 Some(Step::Answer(t)) => return Ok(t),
+                // The screen does not answer it yet; now it may go and look for the answer.
+                Some(Step::Look) | None if answer && self.agent.ready() => return self.work(goal, title, apps, stop, r),
+                Some(Step::Look) | None if answer => continue,
                 Some(Step::Look) | None if r.steps.len() == known => {
                     // Nothing to add after acting is this model's other way to say "done", unless
                     // the goal has more parts. Then it gets one more look, and has to decide.
@@ -385,6 +461,221 @@ impl Engine {
         bail!("I ran out of tries for that")
     }
 
+    /// Gets a launcher or a web game going, once it has loaded.
+    fn press_play(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<String> {
+        let game = r.steps.last().and_then(|s| s.split_once("%5Cplay+")).map(|s| s.1.trim_end_matches("+online").replace('+', " "));
+        match game {
+            Some(g) => self.start_web_game(&g, title, stop, r),
+            None => self.start_launcher(goal, title, apps, stop, r),
+        }
+    }
+
+    fn start_launcher(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<String> {
+        let end = Instant::now() + Duration::from_secs(if self.agent.ready() { 12 } else { 25 });
+        while Instant::now() < end {
+            halted(stop)?;
+            self.hud.show(Mode::Thinking, title, "waiting for its Play button");
+            let win = self.desk().active_window();
+            let shot = self.shot()?;
+            let view = lock(&self.scaler).sharp(&shot, win.rect.as_ref(), 1600)?;
+            r.plans += 1;
+            if self.planner.sees("a big \"Play\" button", &view.jpeg)? {
+                let (x, y) = self.planner.find("Click the \"Play\" button", &view.jpeg)?;
+                if self.press_if_play(&shot, view.to_screen(x, y), win, title, stop, r)? {
+                    return Ok("Done".into());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        if self.agent.ready() {
+            return self.work(goal, title, apps, stop, r);
+        }
+        bail!("It is open, but I can't see a Play button")
+    }
+
+    /// Game sites are full of advertisements that say "Play". Only the larger model can tell them
+    /// apart, so without it the last press is left to the user.
+    fn start_web_game(&self, game: &str, title: &str, stop: &Stop, r: &mut Report) -> Result<String> {
+        let name = crate::apps::clean(game).replace(' ', "");
+        // The window's title names the page. Until it does, the old page is showing.
+        let here = || crate::apps::clean(&self.desk().active_window().title).replace(' ', "").contains(&name);
+        let end = Instant::now() + Duration::from_secs(20);
+        self.hud.show(Mode::Thinking, title, "waiting for it to load");
+        while !here() {
+            halted(stop)?;
+            if Instant::now() > end {
+                bail!("I opened a page for {game}, but it has not loaded");
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        self.settle(stop)?;
+        let open = format!("{} is open", sentence(game));
+        if !self.agent.ready() {
+            return Ok(open);
+        }
+        let what = format!("Click the button that starts the {game} game itself. Advertisements that say Play or Start do not count");
+        let end = Instant::now() + Duration::from_secs(12);
+        loop {
+            // The game loads after its page, and advertisements push things around meanwhile.
+            std::thread::sleep(Duration::from_millis(700));
+            halted(stop)?;
+            let win = self.desk().active_window();
+            let shot = self.shot()?;
+            let view = lock(&self.scaler).sharp(&shot, win.rect.as_ref(), 1280)?;
+            r.plans += 1;
+            if let Some((x, y)) = self.agent.find(&what, &view.jpeg)? {
+                if self.press_if_play(&shot, view.to_screen(x, y), win, title, stop, r)? {
+                    break;
+                }
+            }
+            // Many games start on their own board, with nothing to press.
+            if Instant::now() > end {
+                return Ok(open);
+            }
+        }
+        if !here() {
+            self.desk().press(&Chord::parse("alt+left")?)?;
+            bail!("That button led somewhere else, so I went back. {open}");
+        }
+        Ok("Done".into())
+    }
+
+    /// Presses a button only when what is there really reads as Play.
+    fn press_if_play(&self, shot: &Shot, at: (f64, f64), win: Window, title: &str, stop: &Stop, r: &mut Report) -> Result<bool> {
+        let label = self.planner.label(&lock(&self.scaler).closeup(shot, at.0, at.1)?)?;
+        let said = crate::apps::clean(&label);
+        // "Play now" and longer lines are what advertisements say.
+        if !["play", "play game", "play button", "start", "start game", "launch", "launch game", "new game"].contains(&said.as_str()) {
+            return Ok(false);
+        }
+        let shown = format!("click \"{}\"", label.trim_matches(['"', '.']));
+        self.hud.show(Mode::Acting, title, &shown);
+        self.hand(stop, win, |h| {
+            h.glide(at.0, at.1)?;
+            h.click(false, 1)
+        })?;
+        r.steps.push(shown);
+        std::thread::sleep(Duration::from_millis(1000));
+        self.settle(stop)?;
+        Ok(true)
+    }
+
+    /// Gives the whole task to the larger model: look, one action, look again.
+    fn work(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<String> {
+        let names = apps.names();
+        let mut past: Vec<Turn> = r.steps.iter().map(|s| Turn { reply: format!("<think>First step.</think>\n<action>{}</action>", started(s)), note: String::new() }).collect();
+        let mut allowed: Vec<String> = vec![];
+        let (mut same, mut last) = (0, None);
+        for _ in 0..self.cfg.agent.max_steps {
+            halted(stop)?;
+            let doing = r.steps.last().cloned().unwrap_or_default();
+            self.hud.show(Mode::Thinking, title, &doing);
+            let shot = self.shot()?;
+            let win = self.desk().active_window();
+            let (view, before) = {
+                let mut s = lock(&self.scaler);
+                (s.sharp(&shot, win.rect.as_ref(), self.cfg.agent.image_width)?, s.thumb(&shot)?)
+            };
+            r.plans += 1;
+            let (thought, act, reply) = self.agent.next(goal, &names, &past, &view.jpeg)?;
+            halted(stop)?;
+            same = if last.as_ref() == Some(&act) && act != Act::Wait { same + 1 } else { 0 };
+            if same >= 3 {
+                bail!("I'm stuck: the same step keeps doing nothing");
+            }
+            last = Some(act.clone());
+            let mut shown = describe(&act, &thought);
+            self.hud.show(Mode::Acting, title, &shown);
+            let mut note = String::new();
+            let step = match act {
+                Act::Finished(t) => return Ok(if t.trim().is_empty() { "Done".into() } else { t }),
+                Act::CallUser(t) => bail!(Halt(t)),
+                Act::Wait => {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    None
+                }
+                Act::Mouse(g, p) => {
+                    let at = view.to_screen(p.0, p.1);
+                    if g != Gesture::Hover {
+                        let label = lock(&self.scaler).closeup(&shot, at.0, at.1).and_then(|j| self.planner.label(&j));
+                        // Judge a click by what is really under it, and by what the model says it is.
+                        let what = format!("Click \"{}\"", label.as_deref().unwrap_or(&thought).trim_matches(['"', '.']));
+                        let named: String = thought.split('"').skip(1).step_by(2).collect::<Vec<_>>().join(" ");
+                        let q = risk(&Step::Mouse(g, what.clone()), goal, &win).or_else(|| risk(&Step::Mouse(g, format!("Click \"{named}\"")), goal, &win));
+                        if let Some(q) = q.filter(|q| self.cfg.safety.confirm && !allowed.contains(q)) {
+                            self.ask(&q, stop)?;
+                            allowed.push(q);
+                        }
+                        if let Ok(l) = label {
+                            shown = format!("click \"{}\"", l.trim_matches(['"', '.']));
+                        }
+                    }
+                    self.hand(stop, win, |h| {
+                        h.glide(at.0, at.1)?;
+                        match g {
+                            Gesture::Hover => Ok(()),
+                            Gesture::Double => h.click(false, 2),
+                            g => h.click(g == Gesture::Right, 1),
+                        }
+                    })?;
+                    None
+                }
+                Act::Drag(a, b) => {
+                    let (a, b) = (view.to_screen(a.0, a.1), view.to_screen(b.0, b.1));
+                    self.hand(stop, win, |h| {
+                        h.glide(a.0, a.1)?;
+                        h.button(false, true)?;
+                        for i in 1..=12 {
+                            let k = i as f64 / 12.0;
+                            h.glide(a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)?;
+                        }
+                        std::thread::sleep(Duration::from_millis(60));
+                        h.button(false, false)
+                    })?;
+                    None
+                }
+                Act::Scroll(n) => Some(Step::Scroll(n)),
+                Act::Type(t) => Some(Step::Write(t)),
+                Act::Keys(k) => match Chord::parse(&k) {
+                    // Desktop shortcuts are the user's own, and unknown to the model.
+                    Ok(c) if c.mods & crate::keys::SUPER == 0 => Some(Step::Press(k)),
+                    _ => {
+                        note = format!("The keys {k} cannot be pressed here.");
+                        None
+                    }
+                },
+                Act::Open(n) => match (apps.find(&n), reflex::parse(&format!("open {n}"), apps, &self.cfg)) {
+                    (Some(a), _) => Some(Step::Open(a.name.clone())),
+                    (None, Some(s)) if s.len() == 1 => s.into_iter().next(),
+                    _ => {
+                        note = format!("No app called {n} is installed. Search opens the best website for it.");
+                        None
+                    }
+                },
+                Act::Search(q) => Some(Step::Goto(reflex::first_result(&q))),
+            };
+            if let Some(s) = &step {
+                self.perform(s, goal, apps, stop, false, true)?;
+            }
+            r.steps.push(shown);
+            let after = self.settle(stop)?;
+            if note.is_empty() && diff(&before, &after) < 0.0005 {
+                note = "Nothing on the screen has changed after that.".into();
+            }
+            past.push(Turn { reply, note });
+        }
+        bail!("That took too many steps, so I stopped")
+    }
+
+    /// Lends out the mouse for a moment, under the same rules as every other click.
+    fn hand(&self, stop: &Stop, window: Window, f: impl FnOnce(&mut Hands) -> Result<()>) -> Result<()> {
+        let mut hands = Hands { e: self, desk: self.desk(), stop, window, put: None };
+        hands.put = hands.desk.real_cursor();
+        let r = f(&mut hands);
+        hands.desk.release_all();
+        r
+    }
+
     /// Waits until the screen stops changing, at most about a second.
     fn settle(&self, stop: &Stop) -> Result<Vec<u8>> {
         std::thread::sleep(Duration::from_millis(60));
@@ -406,7 +697,8 @@ impl Engine {
 
     /// After starting something: waits for a new focused window, then for it to finish drawing.
     fn arrive(&self, before: &Window, stop: &Stop) -> Result<()> {
-        let end = Instant::now() + Duration::from_secs(8);
+        // Launchers can take their time.
+        let end = Instant::now() + Duration::from_secs(15);
         while Instant::now() < end {
             halted(stop)?;
             let w = self.desk().active_window();
@@ -473,6 +765,8 @@ impl Engine {
                 }
             }
             Step::Write(t) => desk.type_text(t, &|| stop.load(Ordering::SeqCst)).map_err(|e| halted(stop).err().unwrap_or(e))?,
+            // Hyprland gives this no meaning of its own, and models know it from Windows.
+            Step::Press(k) if k.eq_ignore_ascii_case("alt+f4") => return self.perform(&Step::CloseWindow, goal, apps, stop, trusted, more),
             Step::Press(k) => {
                 desk.press(&Chord::parse(k)?)?;
                 if more {
@@ -494,7 +788,25 @@ impl Engine {
                     self.settle(stop)?;
                 }
             }
-            Step::CloseWindow => desk.close_window()?,
+            Step::CloseWindow => match desk.close(None)? {
+                Some(true) => {}
+                Some(false) => bail!("The window is still open; it may be asking about unsaved work"),
+                None => bail!("no window is focused"),
+            },
+            Step::CloseApp(name) => {
+                let mut names = apps.find(name).map(|a| a.window_names()).unwrap_or_default();
+                names.push(name.clone());
+                match desk.close(Some(&names))? {
+                    Some(true) => {}
+                    Some(false) => bail!("{name} is still open; it may be asking about unsaved work"),
+                    None => bail!("{name} is not open"),
+                }
+            }
+            Step::Media(m) => {
+                if !crate::media::control(m)? {
+                    bail!(Elsewhere);
+                }
+            }
             Step::Desktop(d) => match (&desk.hypr, d) {
                 (Some(h), Desktop::Workspace(n)) => h.workspace(n)?,
                 (Some(h), Desktop::MoveToWorkspace(n)) => h.move_to_workspace(n)?,
@@ -518,7 +830,15 @@ impl Engine {
     fn point(&self, what: &str, g: Gesture, window: Window, stop: &Stop) -> Result<()> {
         let mut hands = Hands { e: self, desk: self.desk(), stop, window, put: None };
         hands.put = hands.desk.real_cursor();
-        let r = lock(&self.dexter).act(what, g, &mut hands);
+        // LFM3 is faster and better at finding things, icons above all. Dexter-1 draws drags, and
+        // takes over when LFM3 does not answer.
+        let r = match self.cfg.planner.click && g != Gesture::Drag {
+            true => match self.aim(what, g, &mut hands) {
+                Err(e) if e.downcast_ref::<ureq::Error>().is_some() => lock(&self.dexter).act(what, g, &mut hands),
+                r => r,
+            },
+            false => lock(&self.dexter).act(what, g, &mut hands),
+        };
         hands.desk.release_all();
         r.map(|_| ()).map_err(|e| {
             if e.downcast_ref::<Halt>().is_some() || !e.to_string().contains("not found") {
@@ -527,6 +847,27 @@ impl Engine {
             let target = what.split_once(' ').map_or(what, |w| w.1);
             anyhow::anyhow!("I can't find {target}")
         })
+    }
+
+    fn aim(&self, what: &str, g: Gesture, hands: &mut Hands) -> Result<(f64, f64)> {
+        let shot = self.shot()?;
+        let view = lock(&self.scaler).sharp(&shot, hands.window.rect.as_ref(), self.cfg.planner.click_width)?;
+        let (x, y) = self.planner.find(what, &view.jpeg)?;
+        let p = view.to_screen(x, y);
+        // Nothing risky was asked for, or it was already agreed to. Make sure a near miss is not either.
+        if self.cfg.safety.confirm && g != Gesture::Hover && risk(&Step::Mouse(g, what.into()), "", &hands.window).is_none() {
+            let label = lock(&self.scaler).closeup(&shot, p.0, p.1).and_then(|j| self.planner.label(&j)).unwrap_or_default();
+            if let Some(q) = risk(&Step::Mouse(g, format!("Click \"{}\"", label.trim_matches(['"', '.']))), "", &hands.window) {
+                self.ask(&q, hands.stop)?;
+            }
+        }
+        hands.glide(p.0, p.1)?;
+        match g {
+            Gesture::Hover => {}
+            Gesture::Double => hands.click(false, 2)?,
+            g => hands.click(g == Gesture::Right, 1)?,
+        }
+        Ok(p)
     }
 
     /// Asks before something risky. Yes comes from the listen key, a spoken yes, or `sky-crash yes`.
@@ -562,6 +903,30 @@ impl Engine {
 
     pub fn app_count(&self) -> usize {
         self.apps.read().map_or(0, |a| a.len())
+    }
+}
+
+/// A step already taken, in the larger model's own words.
+fn started(step: &str) -> String {
+    let q = |s: &str| s.replace(['\\', '\''], "");
+    match step.split_once(' ') {
+        Some(("goto", u)) if u.contains("%5C") => format!("Search(query='{}')", q(&u.split("%5C").nth(1).unwrap_or("").replace('+', " "))),
+        Some(("open" | "goto", n)) => format!("Open(name='{}')", q(n)),
+        _ => "Wait()".into(),
+    }
+}
+
+/// What the HUD shows for an action.
+fn describe(a: &Act, thought: &str) -> String {
+    match a {
+        Act::Mouse(..) | Act::Drag(..) => thought.chars().take(90).collect(),
+        Act::Scroll(n) => Step::Scroll(*n).show(),
+        Act::Type(t) => format!("type \"{}\"", t.trim_end()),
+        Act::Keys(k) => format!("press {k}"),
+        Act::Open(n) => format!("open {n}"),
+        Act::Search(q) => format!("look up {q}"),
+        Act::Wait => "wait".into(),
+        Act::CallUser(t) | Act::Finished(t) => t.clone(),
     }
 }
 
@@ -662,6 +1027,9 @@ fn risk(s: &Step, goal: &str, win: &Window) -> Option<String> {
             let said = reflex::norm(goal).contains("enter");
             if c.is_enter() && terminal && !said {
                 return ask("press Enter in the terminal".into());
+            }
+            if c.is_enter() && c.mods & crate::keys::CTRL != 0 && !said {
+                return ask("send this".into());
             }
             (c.name == "Delete" && !goal.to_lowercase().contains("delete")).then(|| "Press Delete?".to_string())
         }

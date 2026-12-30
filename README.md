@@ -2,8 +2,9 @@
 
 Say what you want done on your Linux desktop, and it does it. Built for **Hyprland**, with **KDE Plasma 6** as the second home.
 
-- **LFM3-Omni-2B** is a thin planner. One call turns your words and a screenshot into a few short steps.
-- **Dexter-1** does the mouse work. It gets one gesture at a time, such as `Click the "Filters" button`.
+- **LFM3-Omni-2B** is a thin planner, and finds what to click. One call turns your words and a screenshot into a few short steps.
+- **UI-Venus-2-9B** (optional) sees longer tasks through: it looks, takes one action, and looks again until the screen shows that it is done.
+- **Dexter-1** draws drags, and stands in when LFM3 does not answer a click.
 - Common phrases use **no model at all**: opening apps and sites, tabs, windows, workspaces, volume, typing, scrolling.
 - Everything runs on your own network. By default it refuses model servers outside it.
 
@@ -37,7 +38,7 @@ sky-crash bench             # measures each part on your machine
 
 ### Things that happen instantly
 
-"open firefox", "go to example dot com", "search the web for …", "switch to kitty", "workspace three", "move this to workspace two", "close window", "fullscreen", "new tab", "go back", "refresh", "copy", "paste", "undo", "save", "press control shift T", "type …", "scroll down", "volume up", "mute", "pause", "next song", "lock the screen". Join them with "and": "open firefox and go to github.com".
+"open firefox", "go to example dot com", "search the web for …", "switch to kitty", "workspace three", "move this to workspace two", "close window", "close firefox", "fullscreen", "new tab", "go back", "refresh", "copy", "paste", "undo", "save", "press control shift T", "type …", "scroll down", "volume up", "mute", "pause this video", "next song", "lock the screen". Join them with "and": "open firefox and go to github.com".
 
 Add your own in the config:
 
@@ -54,19 +55,37 @@ do = "open firefox and go to github.com"
 
 ## Speed
 
-Measured on Hyprland 0.57 at 1920x1080, with both models sharing one Tesla V100:
+Measured on Hyprland 0.57 at 1920x1080, with the models sharing one Tesla V100:
 
 | | Time |
 |---|---|
 | Command reaching the running program | 0.2 ms |
-| Understanding an instant phrase | 0.1 ms |
-| Shortcuts, workspaces, typing | under 0.05 s |
+| Shortcuts, workspaces, typing, closing apps, pausing media | under 0.1 s |
 | Answering a question about the screen | about 0.8 s |
 | "Click the Filters button" | about 2 s |
-| "Add a sourdough to the cart" (plan, then click) | about 3 s |
-| Three clicks in one sentence | about 9 s |
+| "Add a sourdough to the cart" (plan, then click) | about 3 to 4 s |
+| "Open minecraft and launch the game", with a slow launcher | about 10 s |
+| Each step of a longer task with UI-Venus-2-9B | about 5 to 8 s |
 
-Clicks are limited by Dexter-1, which needs about 1.1 s to read a new screen on that card. A newer GPU, or one card per model, is the way to make them faster.
+Finding 81 buttons, links and icons on 12 real websites, by their accessible names (some of which are not visible):
+
+| | Hits | Time each |
+|---|---|---|
+| LFM3-Omni-2B, 1920 px wide (used) | 60 | 1.5 s |
+| Dexter-1 | 39 | 1.1 to 1.8 s |
+| UI-Venus-2-9B, 1280 px wide | 65 | 3.7 s |
+
+## The larger model
+
+Without it, Sky Crash still opens games and presses Play in launchers. With it, it can also carry out tasks such as "find the video about canoes and play it", and tell a web game's Play button from the advertisements around it. It needs about 8 GB of GPU memory:
+
+```bash
+hf download bartowski/UI-Venus-2-9B-GGUF UI-Venus-2-9B-Q4_K_M.gguf mmproj-UI-Venus-2-9B-f16.gguf --local-dir .
+llama-server -m UI-Venus-2-9B-Q4_K_M.gguf --mmproj mmproj-UI-Venus-2-9B-f16.gguf --alias ui-venus-2-9b \
+  -ngl 999 -fa on --jinja -c 32768 -np 1 -b 2048 -ub 2048 --image-max-tokens 2200 --host 0.0.0.0 --port 8082
+```
+
+Sky Crash notices when it is running. Its authors have not settled the license of the weights yet, so check that before any commercial use.
 
 ## Configure
 
@@ -85,16 +104,17 @@ These checks look at what a step says. They are a safety net and not a guarantee
 1. Pressing the key starts the microphone. While you talk, both models are already looking at the screen.
 2. Your words go to speech recognition. If they are an instant phrase, it acts right there.
 3. Otherwise the planner streams its steps, limited by a grammar to what this goal can need, and the first step starts as soon as its line is complete.
-4. For a click, Dexter-1 names a point. If the point is far from where it was looking, it gets one close look before the button goes down.
+4. For a click, LFM3 names a point on a sharp screenshot. What is under that point is read back before the button goes down, so a near miss on something like "Delete" asks first.
 5. If the plan needs a new screen, it waits for the screen to settle, looks, and plans again.
+6. Opening a game or a launcher goes on until its Play button has been pressed. Longer tasks go to the larger model when it is running, and so does anything the planner gets stuck on.
 
 The HUD lets clicks through, and is painted out of every screenshot so the models never read it.
 
 ## Limits
 
-- Dexter-1 can pick the wrong one of several targets that look the same or nearly the same.
-- A 2B planner is good at short goals and loses the thread on long ones. Clear lists such as "open the filters, tick gluten free and apply" are split up for it.
-- "Done" means every step was carried out. It does not check the result.
+- Small unlabelled icons are the hardest targets; expect some misses on busy pages.
+- A 2B planner is good at short goals and loses the thread on long ones. The larger model is much better at them, and slower.
+- "Done" from the planner means every step was carried out, not that the result was checked. The larger model does look at the result.
 - On KDE, moving the mouse does not stop a run, because KWin does not report the pointer position.
 
 ## Build

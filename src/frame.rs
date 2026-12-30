@@ -76,17 +76,33 @@ impl Scaler {
         jpeg(&px, w, h, 80, SamplingFactor::R_4_2_0)
     }
 
+    /// On an ultrawide screen, only the focused window: fitting all of it would shrink the text away.
+    fn region(s: &Shot, focus: Option<&Rect>) -> (Rect, Option<[f64; 4]>) {
+        let all = s.rect;
+        let win = focus.filter(|_| all.w / all.h > 2.0).and_then(|f| f.intersect(&all)).filter(|r| r.w > 200.0 && r.h > 200.0);
+        match win {
+            Some(r) => {
+                let k = s.w as f64 / all.w;
+                (r, Some([(r.x - all.x) * k, (r.y - all.y) * k, r.w * k, r.h * k]))
+            }
+            None => (all, None),
+        }
+    }
+
+    /// A sharp picture for finding things to click: icons vanish in a smaller one.
+    pub fn sharp(&mut self, s: &Shot, focus: Option<&Rect>, width: u32) -> Result<View> {
+        let (screen, crop) = Self::region(s, focus);
+        let real = crop.map_or(s.w as f64, |c| c[2]);
+        // Portrait screens get the same number of pixels, not the same width.
+        let w = (width as f64 * (screen.w / screen.h * 9.0 / 16.0).sqrt().min(1.0)).min(real).max(64.0);
+        let (w, h) = (w.round() as u32, (w * screen.h / screen.w).round().max(1.0) as u32);
+        let px = self.scale(s, crop, w, h, FilterType::Lanczos3)?;
+        Ok(View { jpeg: jpeg(&px, w, h, 88, SamplingFactor::R_4_4_4)?, w, h, inner: [0.0, 0.0, w as f64, h as f64], screen, thumb: self.thumb(s)? })
+    }
+
     /// Fits the screen, or `focus` on ultrawide screens, into the closest trained size.
     pub fn dexter(&mut self, s: &Shot, focus: Option<&Rect>) -> Result<View> {
-        let mut screen = s.rect;
-        let mut crop = None;
-        if screen.w / screen.h > 2.0 {
-            if let Some(r) = focus.and_then(|f| f.intersect(&screen)).filter(|r| r.w > 200.0 && r.h > 200.0) {
-                let k = s.w as f64 / screen.w;
-                crop = Some([(r.x - screen.x) * k, (r.y - screen.y) * k, r.w * k, r.h * k]);
-                screen = r;
-            }
-        }
+        let (screen, crop) = Self::region(s, focus);
         let aspect = screen.w / screen.h;
         let gap = |c: &(u32, u32)| (c.0 as f64 / c.1 as f64 / aspect).ln().abs();
         let (w, h) = *DEXTER_SIZES.iter().min_by(|a, b| gap(a).total_cmp(&gap(b))).unwrap_or(&DEXTER_SIZES[0]);
@@ -117,6 +133,16 @@ impl Scaler {
             screen,
             thumb: self.thumb(s)?,
         })
+    }
+
+    /// A close-up of what is around a point on the desktop.
+    pub fn closeup(&mut self, s: &Shot, x: f64, y: f64) -> Result<Vec<u8>> {
+        let k = s.w as f64 / s.rect.w;
+        let (w, h) = ((320.0 * k).min(s.w as f64), (80.0 * k).min(s.h as f64));
+        let left = ((x - s.rect.x) * k - w / 2.0).clamp(0.0, s.w as f64 - w);
+        let top = ((y - s.rect.y) * k - h / 2.0).clamp(0.0, s.h as f64 - h);
+        let px = self.scale(s, Some([left, top, w, h]), 320, 80, FilterType::Lanczos3)?;
+        jpeg(&px, 320, 80, 88, SamplingFactor::R_4_4_4)
     }
 
     /// A small green-channel picture, enough to notice change.
@@ -162,6 +188,8 @@ mod tests {
         let s = shot(3440, 1440, Rect { x: 0.0, y: 0.0, w: 3440.0, h: 1440.0 });
         let win = Rect { x: 1720.0, y: 0.0, w: 1720.0, h: 1440.0 };
         let v = Scaler::new().dexter(&s, Some(&win)).unwrap();
+        let sharp = Scaler::new().sharp(&s, Some(&win), 1600).unwrap();
+        assert_eq!(sharp.to_screen(0.5, 0.5), (2580.0, 720.0));
         let (x, y) = v.to_screen(0.5, 0.5);
         assert!((x - 2580.0).abs() < 1.0 && (y - 720.0).abs() < 1.0);
     }

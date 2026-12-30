@@ -13,6 +13,7 @@ pub struct App {
     id: String,
     exec: String,
     terminal: bool,
+    wm_class: String,
 }
 
 pub struct Apps(Vec<App>);
@@ -28,6 +29,9 @@ const KINDS: &[(&[&str], &str)] = &[
     (&["mail", "email"], "Email"),
     (&["settings", "system settings"], "Settings"),
 ];
+
+/// Words that point at whatever is there, and name no app.
+pub const VAGUE: &[&str] = &["app", "application", "program", "game", "window", "it", "this", "that", "this app", "this game", "video", "music", "page"];
 
 pub fn clean(s: &str) -> String {
     let s: String = s.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { ' ' }).collect();
@@ -67,7 +71,8 @@ impl Apps {
         let n = clean(name);
         let n = n.strip_prefix("the ").or(n.strip_prefix("a ")).or(n.strip_prefix("my ")).unwrap_or(&n);
         let n = n.strip_suffix(" app").unwrap_or(n);
-        if n.is_empty() {
+        // "Launch the game" is about something on the screen, not an app with that keyword.
+        if n.is_empty() || VAGUE.contains(&n) {
             return None;
         }
         if let Some(k) = KINDS.iter().find(|k| k.0.contains(&n)) {
@@ -103,6 +108,15 @@ impl Apps {
             }
         }
         self.0.iter().filter(fits).min_by_key(|a| a.name.len())
+    }
+
+    /// All app names, for a model to choose from.
+    pub fn names(&self) -> String {
+        let mut v: Vec<&str> = self.0.iter().map(|a| a.name.as_str()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v.truncate(150);
+        v.join(", ")
     }
 
     /// Names of apps mentioned in a longer goal, for the planner to choose from.
@@ -145,6 +159,7 @@ fn parse(id: &str, text: &str) -> Option<App> {
             "Keywords" => a.keywords = v.into(),
             "Categories" => a.categories = v.into(),
             "Exec" => a.exec = v.into(),
+            "StartupWMClass" => a.wm_class = v.into(),
             "Terminal" => a.terminal = v == "true",
             "NoDisplay" | "Hidden" if v == "true" => return None,
             "Type" if v != "Application" => return None,
@@ -155,6 +170,23 @@ fn parse(id: &str, text: &str) -> Option<App> {
 }
 
 impl App {
+    pub fn is_game(&self) -> bool {
+        self.categories.split(';').any(|c| c == "Game")
+    }
+
+    /// What its windows may call themselves.
+    pub fn window_names(&self) -> Vec<String> {
+        let id = self.id.trim_end_matches(".desktop");
+        let program = self.exec.split(' ').next().unwrap_or("").rsplit('/').next().unwrap_or("");
+        let mut v = vec![self.wm_class.clone(), id.into(), id.rsplit('.').next().unwrap_or(id).into(), self.name.clone()];
+        // A launcher script says nothing about the app behind it.
+        if !["sh", "bash", "env", "flatpak", "steam", "python3", "gtk-launch"].contains(&program) {
+            v.push(program.into());
+        }
+        v.retain(|s| !s.is_empty());
+        v
+    }
+
     pub fn launch(&self) -> std::io::Result<()> {
         // Field codes (%u, %F, ...) stand for files, and there are none.
         let mut cmd = String::new();

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 pub struct Config {
     pub planner: Planner,
     pub dexter: Dexter,
+    pub agent: Agent,
     pub asr: Asr,
     pub speech: Speech,
     pub hud: Hud,
@@ -25,9 +26,25 @@ pub struct Planner {
     pub url: String,
     pub model: String,
     pub image_width: u32,
+    /// Find click targets with this model too. Off: Dexter-1 does all of it.
+    pub click: bool,
+    /// Picture width for that. Smaller is faster and misses more small icons.
+    pub click_width: u32,
     pub timeout_s: f64,
     /// How many times it may look at the screen again within one command.
     pub max_looks: usize,
+}
+
+/// A larger model that sees a whole task through. Sky Crash works without it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Agent {
+    /// Empty: never used. Not running: the planner does what it can.
+    pub url: String,
+    pub model: String,
+    pub image_width: u32,
+    pub timeout_s: f64,
+    pub max_steps: usize,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,9 +71,9 @@ pub struct Asr {
 pub enum SpeechMode {
     /// Never speaks.
     Off,
-    /// Speaks answers, questions and problems, one or two sentences at most.
+    /// Speaks results, answers, questions and problems, one or two sentences at most.
     Brief,
-    /// Also says when a command is finished, and reads long answers in full.
+    /// Also speaks after key presses and scrolling, and reads long answers in full.
     Full,
 }
 
@@ -136,9 +153,16 @@ impl Default for Planner {
             url: "http://192.168.4.144:8081/v1".into(),
             model: "lfm3-omni-2b".into(),
             image_width: 896,
+            click: true,
+            click_width: 1920,
             timeout_s: 12.0,
             max_looks: 6,
         }
+    }
+}
+impl Default for Agent {
+    fn default() -> Self {
+        Self { url: "http://192.168.4.144:8082/v1".into(), model: "ui-venus-2-9b".into(), image_width: 1024, timeout_s: 60.0, max_steps: 25 }
     }
 }
 impl Default for Dexter {
@@ -260,6 +284,8 @@ mod tests {
         let d = Config::default();
         assert_eq!(c.planner.url, d.planner.url);
         assert_eq!(c.dexter.url, d.dexter.url);
+        assert_eq!((c.agent.url, c.agent.image_width), (d.agent.url, d.agent.image_width));
+        assert_eq!((c.planner.click, c.planner.click_width), (d.planner.click, d.planner.click_width));
         assert_eq!(c.asr.vad_rms_threshold, d.asr.vad_rms_threshold);
         assert_eq!(c.hotkeys.listen, d.hotkeys.listen);
         assert_eq!(c.hud.margin, d.hud.margin);

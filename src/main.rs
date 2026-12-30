@@ -1,5 +1,6 @@
 //! Sky Crash: say what you want done on your desktop.
 
+mod agent;
 mod apps;
 mod audio;
 mod config;
@@ -12,6 +13,7 @@ mod hud;
 mod hypr;
 mod kde;
 mod keys;
+mod media;
 mod net;
 mod planner;
 mod reflex;

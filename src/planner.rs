@@ -61,7 +61,11 @@ pub fn site(name: &str) -> Option<&'static str> {
 /// mistakes: made-up web addresses, apps that are not installed, stray Enter presses.
 ///
 /// `must_act` removes "look", for when looking again has already brought nothing new.
-pub fn grammar(goal: &str, apps: &[String], must_act: bool) -> String {
+/// `answer` allows no steps: what is already on the screen usually answers a question.
+pub fn grammar(goal: &str, apps: &[String], must_act: bool, answer: bool) -> String {
+    if answer {
+        return "root ::= \"answer \" [^\\n]{1,240} | \"look\"\n".into();
+    }
     let l = goal.to_lowercase();
     let word = |w: &str| l.split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
     let mut steps = vec![
@@ -116,6 +120,7 @@ pub struct Ask<'a> {
     pub apps: &'a [String],
     pub jpeg: &'a [u8],
     pub must_act: bool,
+    pub answer: bool,
 }
 
 impl Planner {
@@ -144,7 +149,7 @@ impl Planner {
             "stream": stream, "cache_prompt": true,
         });
         if stream {
-            b["grammar"] = grammar(a.goal, a.apps, a.must_act).into();
+            b["grammar"] = grammar(a.goal, a.apps, a.must_act, a.answer).into();
         }
         b
     }
@@ -166,9 +171,46 @@ impl Planner {
 
     /// Puts the prompt and this picture in the server's cache before the goal is known.
     pub fn warm(&self, jpeg: &[u8]) -> Result<()> {
-        let a = Ask { goal: "", window: "", done: &[], apps: &[], jpeg, must_act: false };
+        let a = Ask { goal: "", window: "", done: &[], apps: &[], jpeg, must_act: false, answer: false };
         self.post(&self.body(&a, false, 1))?.body_mut().read_to_string()?;
         Ok(())
+    }
+
+    /// One short answer about a picture.
+    fn look(&self, jpeg: &[u8], text: &str, grammar: &str) -> Result<String> {
+        let img = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg));
+        let body = json!({
+            "model": self.cfg.model, "temperature": 0, "max_tokens": 24, "cache_prompt": true, "grammar": grammar,
+            "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": img}}, {"type": "text", "text": text}]}],
+        });
+        let v: Value = serde_json::from_str(&self.post(&body)?.body_mut().read_to_string()?)?;
+        Ok(v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string())
+    }
+
+    /// What the thing in the middle of a close-up says.
+    pub fn label(&self, jpeg: &[u8]) -> Result<String> {
+        self.look(jpeg, "What does the button in the middle say or do? Answer in a few words.", r"root ::= [^\n]{1,60}")
+    }
+
+    /// Whether something is on the screen. Reliable for things as plain as a Play button.
+    pub fn sees(&self, what: &str, jpeg: &[u8]) -> Result<bool> {
+        let ask = format!("Is there {what} on this screen? Answer yes or no.");
+        Ok(self.look(jpeg, &ask, r#"root ::= "yes" | "no" | "Yes" | "No""#)?.eq_ignore_ascii_case("yes"))
+    }
+
+    /// Where to click for an instruction, as fractions of the picture. It always points somewhere.
+    pub fn find(&self, what: &str, jpeg: &[u8]) -> Result<(f64, f64)> {
+        let ask = format!(
+            "Output the center point of the position corresponding to the following instruction: \n{}. \n\nThe output should just be the coordinates of a point, in the format [x,y].",
+            what.trim_end_matches('.')
+        );
+        let r = self.look(jpeg, &ask, r#"root ::= "[" n "," " "? n "]"
+n ::= [0-9] | [1-9] [0-9] | [1-9] [0-9] [0-9] | "1000""#)?;
+        let n: Vec<f64> = r.trim_matches(['[', ']']).split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        match n[..] {
+            [x, y] => Ok((x / 1000.0, y / 1000.0)),
+            _ => bail!("the planner sent no position: {r}"),
+        }
     }
 
     /// Streams the plan. `on` gets each step as soon as its line is complete; returning false stops.
@@ -249,12 +291,12 @@ mod tests {
 
     #[test]
     fn grammar_follows_the_goal() {
-        let g = grammar("open the contact page", &[], false);
+        let g = grammar("open the contact page", &[], false, false);
         assert!(!g.contains("\"goto \" url |") && !g.contains("| \"goto \"") && !g.contains("| \"open \""));
-        assert!(grammar("go to example.com", &[], false).contains("| \"goto \" url"));
-        assert!(grammar("open wikipedia", &["Firefox".into()], false).contains("app ::= \"Firefox\""));
-        assert!(g.contains("\"look\"") && !grammar("x", &[], true).contains("\"look\""));
-        assert!(!grammar("that costs 3.50 today", &[], false).contains("| \"goto \""));
+        assert!(grammar("go to example.com", &[], false, false).contains("| \"goto \" url"));
+        assert!(grammar("open wikipedia", &["Firefox".into()], false, false).contains("app ::= \"Firefox\""));
+        assert!(g.contains("\"look\"") && !grammar("x", &[], true, false).contains("\"look\""));
+        assert!(!grammar("that costs 3.50 today", &[], false, false).contains("| \"goto \""));
     }
 
     #[test]

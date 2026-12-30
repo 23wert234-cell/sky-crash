@@ -14,6 +14,10 @@ pub enum Step {
     Scroll(i32),
     Focus(String),
     CloseWindow,
+    /// Closes every window of an app.
+    CloseApp(String),
+    /// Play, Pause, Next or Previous, sent to whatever is playing.
+    Media(&'static str),
     Desktop(Desktop),
     Run(String),
     /// Ends the plan with something to say.
@@ -65,6 +69,21 @@ impl Step {
         })
     }
 
+    /// What to say once this was the last step. None for things that are plain to see or hear.
+    pub fn spoken(&self) -> Option<String> {
+        Some(match self {
+            Step::Scroll(_) | Step::Press(_) | Step::Focus(_) | Step::Desktop(Desktop::Workspace(_)) => return None,
+            Step::Open(a) => format!("Opening {a}"),
+            Step::Goto(u) if u.contains('?') => "Here you go".into(),
+            Step::Goto(u) => format!("Opening {}", u.trim_start_matches("https://").trim_start_matches("www.").split('/').next().unwrap_or(u)),
+            Step::CloseApp(a) => format!("Closed {a}"),
+            Step::CloseWindow => "Closed".into(),
+            Step::Media("Pause") => "Paused".into(),
+            Step::Media(_) => return None,
+            _ => "Done".into(),
+        })
+    }
+
     /// Short text for the HUD and for the planner's history.
     pub fn show(&self) -> String {
         match self {
@@ -85,6 +104,8 @@ impl Step {
             Step::Scroll(n) => format!("scroll {}", if *n < 0 { "up" } else { "down" }),
             Step::Focus(w) => format!("switch to {w}"),
             Step::CloseWindow => "close window".into(),
+            Step::CloseApp(a) => format!("close {a}"),
+            Step::Media(m) => format!("{} the media", m.to_lowercase()),
             Step::Desktop(Desktop::Workspace(n)) => format!("workspace {n}"),
             Step::Desktop(Desktop::MoveToWorkspace(n)) => format!("move window to workspace {n}"),
             Step::Desktop(Desktop::Fullscreen) => "fullscreen".into(),
