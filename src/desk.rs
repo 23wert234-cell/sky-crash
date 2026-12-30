@@ -363,6 +363,14 @@ impl Desk {
     pub fn move_to(&self, x: f64, y: f64) -> Result<()> {
         self.wl().move_to(x, y)
     }
+    /// Moves the mouse by some distance, for games that hold the pointer.
+    pub fn nudge(&self, dx: f64, dy: f64) -> Result<()> {
+        self.wl().nudge(dx, dy)
+    }
+    /// Presses or lets go of one key by its evdev code.
+    pub fn key(&self, code: u32, down: bool) -> Result<()> {
+        self.wl().key(code, down)
+    }
     pub fn button(&self, btn: u32, down: bool) -> Result<()> {
         self.wl().button(btn, down)
     }
@@ -485,6 +493,28 @@ impl Wl {
         self.held.retain(|b| *b != btn);
         if down {
             self.held.push(btn);
+        }
+        self.flush()
+    }
+
+    fn nudge(&mut self, dx: f64, dy: f64) -> Result<()> {
+        if let Some(f) = &self.fake {
+            f.pointer_motion(dx, dy);
+        } else {
+            let t = self.ms();
+            let p = self.vptr(self.last_out)?;
+            p.motion(t, dx, dy);
+            p.frame();
+        }
+        self.flush()
+    }
+
+    fn key(&mut self, code: u32, down: bool) -> Result<()> {
+        self.prepare("")?;
+        if let Some(f) = &self.fake {
+            f.keyboard_key(code, down as u32);
+        } else if let Some(k) = &self.kbd {
+            k.key(self.ms(), code, down as u32);
         }
         self.flush()
     }

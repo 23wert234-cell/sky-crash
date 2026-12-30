@@ -253,6 +253,23 @@ impl Engine {
             if let Some(done) = crate::prism::wanted(goal).filter(|_| shortcut.is_none()).map(|w| self.minecraft(w, &title, &apps, stop, &mut r)).transpose()?.flatten() {
                 return Ok(done);
             }
+            if let Some(m) = crate::craft::parse(goal).filter(|_| shortcut.is_none()) {
+                let desk = self.desk();
+                if crate::craft::in_front(&desk.active_window()) {
+                    r.say = None;
+                    self.hud.show(Mode::Acting, &title, "");
+                    r.first_action = t0.elapsed().as_secs_f64();
+                    let look = || self.shot();
+                    let done = crate::craft::Player::new(&desk, stop, &look).play(&m, &mut |s| self.hud.show(Mode::Acting, &title, s));
+                    halted(stop)?;
+                    let done = done?;
+                    r.steps.push(goal.to_string());
+                    return Ok(done);
+                }
+            }
+            if shortcut.is_none() && crate::craft::beyond(goal) && !goal.contains(" on ") && crate::craft::in_front(&self.desk().active_window()) {
+                bail!("I can't do that in Minecraft. I can walk, turn, jump, mine what you look at, go to coordinates, dig down to a level, and dig tunnels");
+            }
             let quick = shortcut.and_then(reflex::shortcut_steps).or_else(|| reflex::parse(goal, &apps, &self.cfg));
             if let Some(steps) = quick {
                 r.first_action = t0.elapsed().as_secs_f64();

@@ -4,6 +4,7 @@ mod agent;
 mod apps;
 mod audio;
 mod config;
+mod craft;
 mod daemon;
 mod desk;
 mod dexter;

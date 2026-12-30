@@ -61,7 +61,9 @@ do = "open firefox and go to github.com"
 
 ### Minecraft
 
-With [Prism Launcher](https://prismlauncher.org) installed, "play minecraft" or "open minecraft and launch the game" starts the instance you played last, and "launch my skyblock instance" starts that one. "Open minecraft" only opens Prism, and "install minecraft" installs Prism. For Mojang's own launcher, say "install the official minecraft launcher".
+With [Prism Launcher](https://prismlauncher.org) installed, "play minecraft" or "open minecraft and launch the game" starts the instance you played last, and "launch my skyblock instance" starts that one. While you play, these work in the normal game, without mods: "walk forward 10 blocks", "turn around", "look down", "jump", "mine this", "keep mining", "eat", "slot 3", "open my inventory", "go to 100 -200", "dig down to level 11", "dig a tunnel 30 blocks long", "where am I". It needs `wl-clipboard`: the game tells Sky Crash where you are through F3+C. What you had copied is put back, and the positions are removed from cliphist. It does not fight, does not look for ores, and only sees lava that is in view, so mind what you carry. "Stop" lets go of everything.
+
+"Open minecraft" only opens Prism, and "install minecraft" installs Prism. For Mojang's own launcher, say "install the official minecraft launcher".
 
 ### Things it makes
 
