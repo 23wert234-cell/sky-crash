@@ -1,0 +1,53 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: bash -n install.sh
+      # Static, so one binary runs on every distribution.
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - name: Collect files
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/sky-crash sky-crash-x86_64-linux
+          ./sky-crash-x86_64-linux --version
+          sha256sum sky-crash-x86_64-linux > SHA256SUMS.txt
+          echo "$GITHUB_SHA" > RELEASE_SHA.txt
+      - name: Publish
+        if: github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Sky Crash (latest)
+          body: |
+            Built from `${{ github.sha }}`.
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/23wert234-cell/sky-crash/main/install.sh | bash
+            ```
+          make_latest: true
+          files: |
+            sky-crash-x86_64-linux
+            SHA256SUMS.txt
+            RELEASE_SHA.txt

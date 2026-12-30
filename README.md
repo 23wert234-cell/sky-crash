@@ -1,0 +1,107 @@
+# Sky Crash
+
+Say what you want done on your Linux desktop, and it does it. Built for **Hyprland**, with **KDE Plasma 6** as the second home.
+
+- **LFM3-Omni-2B** is a thin planner. One call turns your words and a screenshot into a few short steps.
+- **Dexter-1** does the mouse work. It gets one gesture at a time, such as `Click the "Filters" button`.
+- Common phrases use **no model at all**: opening apps and sites, tabs, windows, workspaces, volume, typing, scrolling.
+- Everything runs on your own network. By default it refuses model servers outside it.
+
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/23wert234-cell/sky-crash/main/install.sh | bash
+```
+
+No root, no ydotool, no `input` group. It installs one static binary, an app entry and a line that starts it at login. On KDE, the app entry also carries the permissions that some KWin versions need for screenshots and mouse control.
+
+## Use
+
+| Key | What it does |
+|---|---|
+| **Super+Space** | Tap and talk, or hold while you talk. Also means "yes" when it asks something. |
+| **Super+Escape** | Stop everything. Also means "no". |
+| **Super+Shift+Space** | Hide or show the HUD |
+
+Hyprland keeps your own bindings: if a key is taken, Sky Crash says so and leaves it alone. On KDE, change the keys in System Settings › Shortcuts.
+
+From a terminal or script:
+
+```bash
+sky-crash do open firefox and go to github.com
+sky-crash do how much is the blue mug
+sky-crash speech off        # off, brief or full
+sky-crash doctor            # checks desktop, models, audio
+sky-crash bench             # measures each part on your machine
+```
+
+### Things that happen instantly
+
+"open firefox", "go to example dot com", "search the web for …", "switch to kitty", "workspace three", "move this to workspace two", "close window", "fullscreen", "new tab", "go back", "refresh", "copy", "paste", "undo", "save", "press control shift T", "type …", "scroll down", "volume up", "mute", "pause", "next song", "lock the screen". Join them with "and": "open firefox and go to github.com".
+
+Add your own in the config:
+
+```toml
+[[shortcut]]
+say = ["lock it"]
+hotkey = "SUPER+F9"
+run = "loginctl lock-session"
+
+[[shortcut]]
+say = ["morning setup"]
+do = "open firefox and go to github.com"
+```
+
+## Speed
+
+Measured on Hyprland 0.57 at 1920x1080, with both models sharing one Tesla V100:
+
+| | Time |
+|---|---|
+| Command reaching the running program | 0.2 ms |
+| Understanding an instant phrase | 0.1 ms |
+| Shortcuts, workspaces, typing | under 0.05 s |
+| Answering a question about the screen | about 0.8 s |
+| "Click the Filters button" | about 2 s |
+| "Add a sourdough to the cart" (plan, then click) | about 3 s |
+| Three clicks in one sentence | about 9 s |
+
+Clicks are limited by Dexter-1, which needs about 1.1 s to read a new screen on that card. A newer GPU, or one card per model, is the way to make them faster.
+
+## Configure
+
+`~/.config/sky-crash/config.toml`. All keys and their defaults are in [config.example.toml](config.example.toml). Run `sky-crash restart` after editing.
+
+## Safety
+
+- It asks before clicks such as pay, buy, delete, send or submit, before Enter in a terminal, and before typing commands such as `sudo` or `rm -`. Answer with the listen key, by voice, or with `sky-crash yes`. No answer means no.
+- Super+Escape stops at once and lets go of any held button.
+- On Hyprland, moving the mouse yourself during a click stops the run.
+
+These checks look at what a step says. They are a safety net and not a guarantee, so keep an eye on anything that matters.
+
+## How a command runs
+
+1. Pressing the key starts the microphone. While you talk, both models are already looking at the screen.
+2. Your words go to speech recognition. If they are an instant phrase, it acts right there.
+3. Otherwise the planner streams its steps, limited by a grammar to what this goal can need, and the first step starts as soon as its line is complete.
+4. For a click, Dexter-1 names a point. If the point is far from where it was looking, it gets one close look before the button goes down.
+5. If the plan needs a new screen, it waits for the screen to settle, looks, and plans again.
+
+The HUD lets clicks through, and is painted out of every screenshot so the models never read it.
+
+## Limits
+
+- Dexter-1 can pick the wrong one of several targets that look the same or nearly the same.
+- A 2B planner is good at short goals and loses the thread on long ones. Clear lists such as "open the filters, tick gluten free and apply" are split up for it.
+- "Done" means every step was carried out. It does not check the result.
+- On KDE, moving the mouse does not stop a run, because KWin does not report the pointer position.
+
+## Build
+
+```bash
+cargo build --release
+cargo test
+```
+
+Rust only, with no C libraries. `protocols/fake-input.xml` comes from KDE's plasma-wayland-protocols (LGPL-2.1-or-later).

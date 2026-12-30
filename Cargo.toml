@@ -1,41 +1,40 @@
 [package]
 name = "sky-crash"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
-description = "Ultra-fast local Linux Wayland desktop automation in Rust with Liquid AI d1-omni-600M System 1, Qwen4-35B-A3B System 2, Cohere ASR, and Pokka TTS"
-
-[lib]
-name = "sky_crash"
-path = "src/lib.rs"
-
-[[bin]]
-name = "sky-crash"
-path = "src/main.rs"
-
-[features]
-default = []
-tls = ["reqwest/rustls-tls"]
+rust-version = "1.85"
+description = "Voice-driven desktop control for Hyprland and KDE Plasma: LFM3-Omni plans, Dexter-1 moves the mouse"
+repository = "https://github.com/23wert234-cell/sky-crash"
 
 [dependencies]
 anyhow = "1"
-async-trait = "0.1"
-base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive"] }
+base64 = "0.22"
+fast_image_resize = "6"
 fontdue = "0.9"
-futures-util = "0.3"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+jpeg-encoder = { version = "0.7", features = ["simd"] }
 libc = "0.2"
-regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream"] }
+memmap2 = "0.9"
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+rmpv = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
-thiserror = "2"
-tokio = { version = "1", features = ["full"] }
-toml = "0.8"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-url = "2"
-uuid = { version = "1", features = ["v4"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+toml = "1"
+tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+ureq = { version = "3", default-features = false }
+wayland-backend = "0.3"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-hyprland = { version = "1", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-plasma = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-scanner = "0.31"
+zbus = "5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+panic = "unwind"
