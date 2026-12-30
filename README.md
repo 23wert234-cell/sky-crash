@@ -5,6 +5,7 @@ Say what you want done on your Linux desktop, and it does it. Built for **Hyprla
 - **LFM3-Omni-2B** is a thin planner, and finds what to click. One call turns your words and a screenshot into a few short steps.
 - **GUI-Owl-1.5-4B** (optional) sees longer tasks through: it looks, takes one action, looks again, and checks the screen before it says that it is done.
 - **Dexter-1** draws drags, and stands in when LFM3 does not answer a click.
+- **Qwen4-35B-A3B** (optional) makes things: presentations, documents, spreadsheets, Blender models, drawings, web pages, music. It writes a script, Sky Crash runs it in a sandbox, and the finished file opens on your screen.
 - Common phrases use **no model at all**: opening apps and sites, tabs, windows, workspaces, volume, typing, scrolling.
 - Everything runs on your own network. By default it refuses model servers outside it.
 
@@ -53,6 +54,29 @@ say = ["morning setup"]
 do = "open firefox and go to github.com"
 ```
 
+### Searching and installing
+
+- "Search for how many blocks are in a beacon" searches the web in a new tab, whatever page is open. Name a site to search it ("search youtube for canoes"), or say "search here for …" for the page in front.
+- "Install spotify", "install blender and open it": from your distribution's repositories, Flathub, or the AUR through paru or yay. It asks first, then runs in a terminal window where you type your own password.
+
+### Things it makes
+
+With the [maker model](#the-maker-model) running:
+
+- "Make a PowerPoint about why bees matter, 6 slides"
+- "Model a wooden dining chair in Blender"
+- "Draw a fox sitting in the snow", or "open KolourPaint and draw a cat" to have it drawn there with the mouse
+- "Make a monthly household budget spreadsheet with a chart"
+- "Write a letter to my landlord asking to fix the heating"
+- "Make a snake game", "make a website for my bakery"
+- "Make a bar chart of the tallest mountains", "compose a calm piano tune"
+
+Then change it: "add a slide about honey after the second one", "make the legs black". This works while its window is in front, or when you name it ("the presentation", "the model"). Every version is saved as a new file in `Documents/Sky Crash`, so nothing you have is overwritten. Changes you made by hand in the app are not carried over into the next version.
+
+Everything stays editable: real slides with real charts, formulas in spreadsheets, named objects in Blender, and an SVG beside each drawing.
+
+This needs `python3` and `bubblewrap`, plus the apps themselves (LibreOffice, Blender). The first time, it downloads python-pptx, python-docx, openpyxl, matplotlib, Pillow and NumPy into its own folder.
+
 ## Speed
 
 Measured on Hyprland 0.57 at 1920x1080, with the models sharing one Tesla V100:
@@ -90,6 +114,19 @@ llama-server -m GUI-Owl-1.5-4B-Instruct.Q4_K_M.gguf --mmproj GUI-Owl-1.5-4B-Inst
 
 Sky Crash notices when it is running. The model is MIT licensed. In 30 runs of ten tasks on live websites and a mock game launcher, 28 were carried out.
 
+## The maker model
+
+Any OpenAI-compatible server on your network will do; set it under `[maker]`. A capable coding model matters here: in a small test, Qwen3.5-4B often failed to produce a working presentation and made up facts, and Qwen3.5-9B needed more attempts than Qwen4-35B-A3B. That one runs with its experts on the CPU, so it needs only about 5 GB of GPU memory, plus 25 GB of RAM:
+
+```bash
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" mmproj-F16.gguf --local-dir .
+llama-server -m UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mmproj mmproj-F16.gguf --no-mmproj-offload --alias maker \
+  --jinja -ngl 999 --n-cpu-moe 999 -ot per_layer_token_embd=CPU -fa on -c 20480 -np 1 -ub 256 -t 16 \
+  --spec-type draft-mtp,ngram-mod --spec-draft-n-max 3 --host 0.0.0.0 --port 8083
+```
+
+Set `-t` to the number of real CPU cores. With more GPU memory, lower `--n-cpu-moe` until it is full.
+
 ## Configure
 
 `~/.config/sky-crash/config.toml`. All keys and their defaults are in [config.example.toml](config.example.toml). Run `sky-crash restart` after editing.
@@ -100,7 +137,9 @@ Sky Crash notices when it is running. The model is MIT licensed. In 30 runs of t
 - Super+Escape stops at once and lets go of any held button.
 - On Hyprland, moving the mouse yourself during a click stops the run.
 
-These checks look at what a step says. They are a safety net and not a guarantee, so keep an eye on anything that matters.
+- Scripts written by the maker model run in a bubblewrap sandbox: no network, no access to your files, and a time limit. Only the finished file comes out. Web pages it makes open in your normal browser.
+
+The checks on clicks look at what a step says. They are a safety net and not a guarantee, so keep an eye on anything that matters.
 
 ## How a command runs
 
@@ -118,6 +157,9 @@ The HUD lets clicks through, and is painted out of every screenshot so the model
 - Small unlabelled icons are the hardest targets; expect some misses on busy pages.
 - A 2B planner is good at short goals and loses the thread on long ones. The task model is much better at them, and slower.
 - After a task of several parts, the screen is checked before Sky Crash says "Done". When it cannot tell, it says so. The planner alone misjudges about one screen in five; the task model rarely does.
+- Facts and figures in things it makes come from a language model. Check them before you rely on them.
+- Drawings are hit and miss, above all animals and people. A drawing or model takes minutes.
+- 3D models are built from simple shapes. Furniture, buildings and vehicles come out well; people, animals and fine sculpting do not.
 - On KDE, moving the mouse does not stop a run, because KWin does not report the pointer position.
 
 ## Build

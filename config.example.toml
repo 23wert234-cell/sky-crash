@@ -21,6 +21,14 @@ image_width = 1024
 timeout_s = 60.0
 max_steps = 25
 
+[maker]                                     # optional: writes slides, documents, 3D models, drawings
+url = "http://192.168.4.144:8083/v1"        # over WireGuard: http://172.17.0.3:8083/v1; "" = never
+model = "maker"
+thinking = "off"                            # off, low, high or xhigh; slower and more careful
+reviews = 1                                 # how often it looks at a 3D model and improves it
+folder = ""                                 # where results go; empty = "Sky Crash" in your documents
+timeout_s = 1200.0
+
 [asr]                                       # voice input
 url = "http://192.168.4.137:8010/v1"
 model = "cohere-transcribe-2.0"

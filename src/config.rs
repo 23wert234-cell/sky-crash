@@ -10,6 +10,7 @@ pub struct Config {
     pub planner: Planner,
     pub dexter: Dexter,
     pub agent: Agent,
+    pub maker: Maker,
     pub asr: Asr,
     pub speech: Speech,
     pub hud: Hud,
@@ -45,6 +46,22 @@ pub struct Agent {
     pub image_width: u32,
     pub timeout_s: f64,
     pub max_steps: usize,
+}
+
+/// A coding model that makes files: slides, documents, 3D models, drawings. Optional too.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Maker {
+    /// Empty: never used.
+    pub url: String,
+    pub model: String,
+    /// "off", "low", "high" or "xhigh": how long it thinks before it writes.
+    pub thinking: String,
+    /// How many times it looks at a 3D model and improves it.
+    pub reviews: usize,
+    /// Where results are saved. Empty: "Sky Crash" in your documents folder.
+    pub folder: String,
+    pub timeout_s: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +182,11 @@ impl Default for Agent {
         Self { url: "http://192.168.4.144:8082/v1".into(), model: "gui-owl-1.5-4b".into(), image_width: 1024, timeout_s: 60.0, max_steps: 25 }
     }
 }
+impl Default for Maker {
+    fn default() -> Self {
+        Self { url: "http://192.168.4.144:8083/v1".into(), model: "maker".into(), thinking: "off".into(), reviews: 1, folder: String::new(), timeout_s: 1200.0 }
+    }
+}
 impl Default for Dexter {
     fn default() -> Self {
         Self { url: "ws://192.168.4.144:8767/ws".into(), timeout_s: 15.0 }
@@ -239,9 +261,9 @@ pub fn parse(text: &str) -> Result<Config> {
     let c: Config = toml::from_str(text)?;
     if !c.safety.allow_remote {
         for (name, url) in
-            [("planner", &c.planner.url), ("dexter", &c.dexter.url), ("asr", &c.asr.url), ("speech", &c.speech.url)]
+            [("planner", &c.planner.url), ("agent", &c.agent.url), ("maker", &c.maker.url), ("dexter", &c.dexter.url), ("asr", &c.asr.url), ("speech", &c.speech.url)]
         {
-            if !is_local(url) {
+            if !url.is_empty() && !is_local(url) {
                 bail!("{name}.url {url} is outside the local network; set safety.allow_remote = true to send your screen or voice there");
             }
         }
@@ -285,6 +307,7 @@ mod tests {
         assert_eq!(c.planner.url, d.planner.url);
         assert_eq!(c.dexter.url, d.dexter.url);
         assert_eq!((c.agent.url, c.agent.image_width), (d.agent.url, d.agent.image_width));
+        assert_eq!((c.maker.url, c.maker.thinking, c.maker.reviews), (d.maker.url, d.maker.thinking, d.maker.reviews));
         assert_eq!((c.planner.click, c.planner.click_width), (d.planner.click, d.planner.click_width));
         assert_eq!(c.asr.vad_rms_threshold, d.asr.vad_rms_threshold);
         assert_eq!(c.hotkeys.listen, d.hotkeys.listen);

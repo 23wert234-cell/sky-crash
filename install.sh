@@ -119,6 +119,10 @@ for k in kbuildsycoca6 kbuildsycoca5; do
   if command -v $k >/dev/null; then $k >/dev/null 2>&1 || true; break; fi
 done
 
+for t in bwrap:bubblewrap python3:python; do
+  command -v "${t%%:*}" >/dev/null || say "To make presentations, 3D models and documents, also install: ${t##*:}"
+done
+
 # --- start at login ---
 case "${XDG_CURRENT_DESKTOP:-}" in
   *KDE*)

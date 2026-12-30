@@ -505,6 +505,10 @@ pub fn doctor() -> Result<()> {
         let state = if net::healthy(&cfg.agent.url) { "" } else { " (not running; long tasks use the planner alone)" };
         line(true, "task model", format!("{}{state}", cfg.agent.url));
     }
+    if !cfg.maker.url.is_empty() {
+        let state = if net::healthy(&cfg.maker.url) { "" } else { " (not running; it makes slides, models and drawings)" };
+        line(true, "maker model", format!("{}{state}", cfg.maker.url));
+    }
     let has = |t: &str| std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(t).is_file()));
     for (what, tools) in [("microphone", ["pw-record", "parec", "arecord"]), ("speaker", ["pw-play", "paplay", "aplay"])] {
         let t = tools.iter().find(|t| has(t));

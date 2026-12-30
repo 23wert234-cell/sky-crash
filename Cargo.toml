@@ -1,6 +1,6 @@
 [package]
 name = "sky-crash"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Voice-driven desktop control for Hyprland and KDE Plasma: LFM3-Omni plans, Dexter-1 moves the mouse"
@@ -15,6 +15,7 @@ fontdue = "0.9"
 jpeg-encoder = { version = "0.7", features = ["simd"] }
 libc = "0.2"
 memmap2 = "0.9"
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 rmpv = "1"
 serde = { version = "1", features = ["derive"] }

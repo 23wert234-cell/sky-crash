@@ -9,6 +9,7 @@ use crate::dexter::{Body, Dexter, Gesture};
 use crate::frame::{diff, Scaler, View};
 use crate::hud::{Hud, Mode};
 use crate::keys::Chord;
+use crate::maker::{self, Maker};
 use crate::planner::{Ask, Planner};
 use crate::reflex;
 use crate::step::{Desktop, Step};
@@ -33,6 +34,7 @@ pub struct Engine {
     desk: RwLock<Arc<Desk>>,
     dexter: Mutex<Dexter>,
     agent: Agent,
+    maker: Maker,
     scaler: Mutex<Scaler>,
     apps: RwLock<Apps>,
     /// Where a pending question wants its answer.
@@ -152,6 +154,7 @@ impl Engine {
         Self {
             planner: Planner::new(cfg.planner.clone()),
             agent: Agent::new(cfg.agent.clone()),
+            maker: Maker::new(cfg.maker.clone()),
             dexter: Mutex::new(Dexter::new(cfg.dexter.clone())),
             scaler: Mutex::new(Scaler::new()),
             apps: RwLock::new(Apps::load()),
@@ -244,6 +247,9 @@ impl Engine {
         let result = (|| -> Result<String> {
             let shortcut = reflex::shortcut(&self.cfg, goal).map(|i| &self.cfg.shortcuts[i]);
             let goal = shortcut.map(|s| s.goal.as_str()).filter(|g| !g.is_empty()).unwrap_or(goal);
+            if let Some((name, open)) = crate::install::wanted(goal).filter(|_| shortcut.is_none()) {
+                return self.install(&name, open, &title, stop, &mut r);
+            }
             let quick = shortcut.and_then(reflex::shortcut_steps).or_else(|| reflex::parse(goal, &apps, &self.cfg));
             if let Some(steps) = quick {
                 r.first_action = t0.elapsed().as_secs_f64();
@@ -277,6 +283,21 @@ impl Engine {
                 return self.press_play(goal, &title, &apps, stop, &mut r);
             }
             r.say = Some("Done".into());
+            if let Some(q) = reflex::web_words(goal) {
+                // The web, whatever page is in front. A site is searched when it is named.
+                let s = Step::Goto(self.cfg.web.search.replace("{}", &reflex::encode(&q)));
+                self.hud.show(Mode::Acting, &title, &format!("search for {q}"));
+                r.first_action = t0.elapsed().as_secs_f64();
+                self.perform(&s, goal, &apps, stop, false, true)?;
+                r.steps.push(s.show());
+                r.say = s.spoken();
+                if !reflex::is_long(goal) {
+                    return Ok("Done".into());
+                }
+            }
+            if let Some(text) = self.create(goal, &title, &apps, stop, &mut r)? {
+                return Ok(text);
+            }
             if is_question(goal) && r.steps.is_empty() {
                 return self.pursue(goal, &title, &apps, stop, &mut r, t0);
             }
@@ -384,6 +405,161 @@ impl Engine {
             }
         }
         r
+    }
+
+    fn install(&self, name: &str, open: bool, title: &str, stop: &Stop, r: &mut Report) -> Result<String> {
+        r.say = None;
+        // It may have been installed a moment ago.
+        if let Some(a) = Apps::load().find(name) {
+            if open {
+                a.launch()?;
+                return Ok(format!("{} is already installed; opening it", a.name));
+            }
+            return Ok(format!("{} is already installed", a.name));
+        }
+        self.hud.show(Mode::Thinking, title, "looking for the package");
+        let Some(p) = crate::install::find(name) else {
+            bail!("I can't find a package called {name} in your package sources");
+        };
+        halted(stop)?;
+        let note = if p.note.is_empty() { String::new() } else { format!(" {}.", p.note) };
+        self.ask(&format!("Install {} from {}?{note}", p.name, p.from), stop)?;
+        self.hud.show(Mode::Acting, title, "installing; type your password in the terminal if it asks");
+        r.steps.push(format!("install {} from {}", p.name, p.from));
+        crate::install::run(&p, stop)?;
+        let fresh = Apps::load();
+        let app = fresh.find(name).or_else(|| fresh.find(&p.name));
+        match app {
+            Some(a) if open => {
+                a.launch()?;
+                Ok(format!("{} is installed; opening it", a.name))
+            }
+            _ => Ok(format!("{} is installed", p.name)),
+        }
+    }
+
+    /// Slides, models, drawings and the like are written, not clicked. None when this is not that.
+    fn create(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<Option<String>> {
+        const PENS: &[&str] = &["kolourpaint", "kolour paint", "pinta", "mypaint", "xournal", "rnote", "tux paint", "excalidraw", "tldraw", "js paint", "jspaint", "paint"];
+        let win = self.desk().active_window();
+        let old = self.maker.revises(goal, &win.title);
+        let Some(mut kind) = old.or_else(|| maker::wanted(goal)) else { return Ok(None) };
+        if !self.maker.ready() {
+            // Clicking it together would fail slowly.
+            if matches!(kind, maker::Kind::Drawing | maker::Kind::Model | maker::Kind::Slides | maker::Kind::Sheet) {
+                bail!("The maker model is not running, and I need it for a {}", kind.name());
+            }
+            return Ok(None);
+        }
+        let mut sheet = None;
+        if kind == maker::Kind::Drawing && old.is_none() {
+            // In a paint program it is drawn there, by hand.
+            let said = format!(" {} ", reflex::norm(goal));
+            let named = PENS.iter().find(|p| ["in ", "on ", "with ", "open ", "using "].iter().any(|w| said.contains(&format!(" {w}{p} "))));
+            let is_pen = |w: &Window| {
+                let t = format!("{} {}", w.class, w.title).to_lowercase();
+                PENS.iter().any(|p| t.contains(p))
+            };
+            if let Some(app) = named.filter(|_| !is_pen(&win)) {
+                let step = if apps.find(app).is_some() { Step::Open(app.to_string()) } else { bail!("I can't find an app called {app}") };
+                self.hud.show(Mode::Acting, title, &step.show());
+                let program = app.replace(' ', "");
+                if ["kolourpaint", "pinta"].contains(&program.as_str()) && maker::has(&program) {
+                    std::process::Command::new(&program)
+                        .arg(maker::blank(goal)?)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .map(|mut c| std::thread::spawn(move || c.wait()))?;
+                    self.arrive(&win, stop)?;
+                } else {
+                    self.perform(&step, goal, apps, stop, false, true)?;
+                }
+                r.steps.push(step.show());
+            }
+            if named.is_some() || is_pen(&win) {
+                match self.sheet(stop) {
+                    Ok(s) => (kind, sheet) = (maker::Kind::Strokes, Some(s)),
+                    // The canvas is in use, and nobody said it has to be this one.
+                    Err(e) if named.is_none() && e.downcast_ref::<Halt>().is_none() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let show = |s: &str| self.hud.show(Mode::Thinking, title, s);
+        let made = self.maker.make(goal, kind, old.is_some(), stop, &show).map_err(|e| halted(stop).err().unwrap_or(e))?;
+        r.plans += 1;
+        if let Some(area) = sheet {
+            self.hud.show(Mode::Acting, title, "drawing");
+            self.draw(&made.source, area, stop)?;
+            r.steps.push("draw it".into());
+            self.settle(stop)?;
+            if crate::pen::inked(&self.shot()?, area) < 0.002 {
+                bail!("I moved the pen, but nothing was drawn. Please choose a pen or brush, then ask me again");
+            }
+            return Ok(Some("Done".into()));
+        }
+        let name = made.file.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        r.steps.push(format!("save {}", made.file.display()));
+        self.hud.show(Mode::Acting, title, &format!("open {name}"));
+        let before = self.desk().active_window();
+        if !maker::open(&made, goal)? {
+            return Ok(Some(format!("I saved {name} in {}, but no app here can open it", made.file.parent().unwrap_or(&made.file).display())));
+        }
+        r.steps.push(format!("open {name}"));
+        let shown = self.arrive(&before, stop)?;
+        if let Some(d) = &made.doubt {
+            eprintln!("make: still doubtful: {d}");
+        }
+        if !shown {
+            return Ok(Some(format!("I saved {name} in {}, but I don't see its window in front", made.file.parent().unwrap_or(&made.file).display())));
+        }
+        Ok(Some(match made.doubt {
+            Some(_) => format!("Your {} is ready, though I'm not happy with every detail. Tell me what to change", kind.name()),
+            None => format!("Your {} is ready: {name}", kind.name()),
+        }))
+    }
+
+    /// The empty canvas of the paint program in front.
+    fn sheet(&self, stop: &Stop) -> Result<[f64; 4]> {
+        for _ in 0..3 {
+            self.settle(stop)?;
+            let shot = self.shot()?;
+            let view = lock(&self.scaler).sharp(&shot, self.desk().active_window().rect.as_ref(), self.cfg.planner.click_width)?;
+            let (x, y) = self.planner.find("Click the middle of the empty white canvas to draw on", &view.jpeg)?;
+            let mid = view.to_screen(0.5, 0.5);
+            let found = [view.to_screen(x, y), mid].into_iter().filter_map(|p| crate::pen::sheet(&shot, p)).max_by(|a, b| (a[2] * a[3]).total_cmp(&(b[2] * b[3])));
+            if let Some(s) = found {
+                return Ok(s);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        bail!("I can't see an empty canvas to draw on")
+    }
+
+    /// Draws with the mouse, line by line. Moving the mouse yourself stops it.
+    fn draw(&self, svg: &str, area: [f64; 4], stop: &Stop) -> Result<()> {
+        let lines = crate::pen::place(&crate::pen::lines(svg)?, area);
+        self.hand(stop, self.desk().active_window(), |h| {
+            for l in &lines {
+                h.glide(l[0].0, l[0].1)?;
+                h.button(false, true)?;
+                std::thread::sleep(Duration::from_millis(8));
+                for (i, p) in l[1..].iter().enumerate() {
+                    if i % 16 == 0 {
+                        h.check()?;
+                    }
+                    h.desk.move_to(p.0, p.1)?;
+                    h.put = Some(*p);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                std::thread::sleep(Duration::from_millis(6));
+                h.button(false, false)?;
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            Ok(())
+        })
     }
 
     /// Runs a hotkey-only shortcut.
@@ -629,6 +805,8 @@ impl Engine {
         let (mut seen, mut doubted, mut click) = (None::<String>, false, true);
         let answer = is_question(goal);
         let (mut pressed, mut repeats, mut waits) = (vec![], 0, 0);
+        let watch = reflex::ends_with_playing(goal);
+        let (mut done, mut strays) = (std::collections::HashMap::<String, u32>::new(), 0);
         // What to search for, and the pages it was already typed on.
         let (query, mut typed) = (reflex::search_words(goal), Vec::<String>::new());
         for _ in 0..self.cfg.agent.max_steps {
@@ -644,6 +822,10 @@ impl Engine {
             r.plans += 1;
             // A new page is where a task ends. Without this look, the model goes on clicking there.
             if !answer && seen.as_ref().is_some_and(|t| *t != win.title) && self.agent.finished(goal, &win.title, &view.jpeg)? {
+                return Ok("Done".into());
+            }
+            // Pressing Play on something that plays would pause it, so ask the player, not the picture.
+            if watch && !r.steps.is_empty() && crate::media::plays(&win.title) {
                 return Ok("Done".into());
             }
             // Searching was the last thing asked for, and a results page has come up.
@@ -676,6 +858,18 @@ impl Engine {
             if !matches!(act, Act::Wait) {
                 waits = 0;
             }
+            // Two or three steps taking turns are a loop as well.
+            if matches!(act, Act::Keys(_) | Act::Type(_) | Act::Fill(..) | Act::Open(_) | Act::Search(_)) {
+                let id = match &act {
+                    Act::Fill(_, t) => format!("fill {t}"),
+                    a => format!("{a:?}"),
+                };
+                let n = done.entry(id).or_insert(0);
+                *n += 1;
+                if *n > 3 {
+                    bail!("I'm stuck: I keep repeating the same steps");
+                }
+            }
             let mut shown = describe(&act, &thought);
             self.hud.show(Mode::Acting, title, &shown);
             let mut note = String::new();
@@ -701,6 +895,14 @@ impl Engine {
                     waits += 1;
                     std::thread::sleep(Duration::from_millis(1200));
                     None
+                }
+                Act::Mouse(_, p) | Act::Fill(p, _) if !reflex::about_browser(goal) && toolbar(&win, shot.rect, view.to_screen(p.0, p.1)) => {
+                    strays += 1;
+                    if strays > 3 {
+                        bail!("I'm stuck: I can't find what I need on this page");
+                    }
+                    past.push(Turn { reply, note: "Not clicked: that belongs to the browser itself, not to the page. Its menu, tabs, address bar and extensions are no part of the task. Use what is on the page, or Search to open another website.".into() });
+                    continue;
                 }
                 Act::Mouse(g, p) => {
                     let mut at = view.to_screen(p.0, p.1);
@@ -742,6 +944,13 @@ impl Engine {
                             click = false;
                             past.push(Turn { reply, note: format!("Not pressed: \"{name}\" was already pressed, and that worked. Do what comes next, or use Finished when nothing is left.") });
                             continue;
+                        }
+                        if !name.is_empty() {
+                            let n = done.entry(format!("click {name}")).or_insert(0);
+                            *n += 1;
+                            if *n > 3 {
+                                bail!("I'm stuck: pressing \"{name}\" does not get me further");
+                            }
                         }
                         pressed.push((before.clone(), name, at));
                         if let Ok(l) = label {
@@ -820,6 +1029,10 @@ impl Engine {
                 }
                 Act::Keys(k) if same > 0 && k.eq_ignore_ascii_case("ctrl+a") => {
                     note = "It is already selected. Use Type on the field now, with the text that belongs there.".into();
+                    None
+                }
+                Act::Keys(k) if !reflex::about_browser(goal) && ["ctrl+l", "alt+d", "f6", "ctrl+k", "ctrl+t", "ctrl+n"].contains(&k.to_lowercase().as_str()) => {
+                    note = "Not pressed: the address bar would replace the page the user has open. Search opens another website in a new tab.".into();
                     None
                 }
                 Act::Keys(k) => match Chord::parse(&k) {
@@ -954,7 +1167,7 @@ impl Engine {
     }
 
     /// After starting something: waits for a new focused window, then for it to finish drawing.
-    fn arrive(&self, before: &Window, stop: &Stop) -> Result<()> {
+    fn arrive(&self, before: &Window, stop: &Stop) -> Result<bool> {
         // Launchers can take their time.
         let end = Instant::now() + Duration::from_secs(15);
         while Instant::now() < end {
@@ -962,11 +1175,11 @@ impl Engine {
             let w = self.desk().active_window();
             if !w.class.is_empty() && (w.class != before.class || w.title != before.title) {
                 self.settle(stop)?;
-                return Ok(());
+                return Ok(true);
             }
             std::thread::sleep(Duration::from_millis(40));
         }
-        Ok(())
+        Ok(false)
     }
 
     /// `more` says another step follows, so this one has to take effect first.
@@ -1272,6 +1485,15 @@ fn kwin(shortcut: String) -> Result<()> {
     let bus = zbus::blocking::Connection::session()?;
     bus.call_method(Some("org.kde.kglobalaccel"), "/component/kwin", Some("org.kde.kglobalaccel.Component"), "invokeShortcut", &(shortcut,))?;
     Ok(())
+}
+
+/// The top of a browser window: tabs, address, menus and extensions. In full screen there is none.
+fn toolbar(w: &Window, screen: crate::desk::Rect, at: (f64, f64)) -> bool {
+    let c = w.class.to_lowercase();
+    let browser = ["firefox", "chrom", "brave", "librewolf", "vivaldi", "edge", "opera"].iter().any(|b| c.contains(b));
+    let Some(r) = w.rect.as_ref().filter(|_| browser) else { return false };
+    let full = r.y <= screen.y && r.h >= screen.h;
+    !full && at.1 >= r.y && at.1 < r.y + 84.0
 }
 
 fn is_document(w: &Window) -> bool {

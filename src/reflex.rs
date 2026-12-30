@@ -184,6 +184,35 @@ pub fn search_words(said: &str) -> Option<String> {
     (!vague).then_some(part)
 }
 
+/// "Search for how many blocks are in a beacon": what to look up, when it is not about the page in
+/// front. It gets a tab of its own, so that nothing the user has open is replaced.
+pub fn web_words(said: &str) -> Option<String> {
+    let parts = split(said);
+    let s = norm(parts.first()?);
+    // A site that is named has its own search.
+    if site_search(&s).is_some() || s.strip_prefix("search ").is_some_and(|r| !r.starts_with("for ") && r.contains(" for ")) {
+        return None;
+    }
+    let q = ["search for ", "search up ", "look up ", "do a search for ", "search "].iter().find_map(|p| s.strip_prefix(p))?;
+    let rest = parts[1..].join(" ").to_lowercase();
+    let padded = format!(" {q} ");
+    let here = [" here ", " this ", " page ", " in the ", " on the ", " in my ", " tab ", " field ", " box "].iter().any(|w| padded.contains(w))
+        || q.starts_with("the ") && q.contains(" for ")
+        || ["cart", "basket", "here", "add ", "this page"].iter().any(|w| rest.contains(w));
+    (!here && !["it", "that", "them", "something"].contains(&q)).then(|| q.to_string())
+}
+
+/// The last thing asked for is to play or watch something.
+pub fn ends_with_playing(said: &str) -> bool {
+    split(said).last().is_some_and(|p| ["play ", "watch ", "listen to "].iter().any(|w| norm(p).starts_with(w)))
+}
+
+/// The browser itself is what this is about, not a page in it.
+pub fn about_browser(said: &str) -> bool {
+    let s = format!(" {} ", norm(said));
+    [" tab ", " tabs ", " browser ", " firefox ", " chrome ", " address ", " url ", " bookmark ", " bookmarks ", " extension ", " extensions ", " addon ", " vpn ", " menu ", " history ", " toolbar ", " private window ", " downloads ", " settings ", " profile "].iter().any(|w| s.contains(w))
+}
+
 /// Nothing comes after the search.
 pub fn ends_with_search(said: &str) -> bool {
     split(said).last().is_some_and(|p| search_words(p).is_some())
@@ -522,6 +551,12 @@ mod tests {
         assert_eq!(search_words("open the shop, look up Rye Bread and add it").as_deref(), Some("Rye Bread"));
         assert_eq!(search_words("search the shop for sourdough").as_deref(), Some("sourdough"));
         assert_eq!(search_words("open the cart"), None);
+        assert_eq!(web_words("Search for how many blocks are in a beacon.").as_deref(), Some("how many blocks are in a beacon"));
+        assert_eq!(web_words("look up canoes and open the first result").as_deref(), Some("canoes"));
+        for s in ["search youtube for canoe building and play the first video", "search for canoes on youtube and play the first one", "search the shop for sourdough", "search here for rye bread", "search for rye and add it to the cart", "search for the word cat on this page", "search for it"] {
+            assert_eq!(web_words(s), None, "{s}");
+        }
+        assert!(ends_with_playing("search youtube for canoes and play the first video") && !ends_with_playing("play x and open the menu"));
         assert!(ends_with_search("go to playmobil and search for castle") && !ends_with_search("search for rye and add it"));
         for s in ["search for shoes in the search box", "find the contact page", "search for lamps", "find it on youtube"] {
             assert_eq!(p(s), None, "{s}");
