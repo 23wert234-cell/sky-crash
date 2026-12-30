@@ -81,6 +81,12 @@ impl Apps {
                 return Some(a);
             }
         }
+        // Whoever has Prism Launcher plays Minecraft with it.
+        if ["minecraft", "minecraft launcher", "prism"].contains(&n) {
+            if let Some(a) = self.prism() {
+                return Some(a);
+            }
+        }
         let score = |a: &App| {
             let (name, id) = (clean(&a.name), clean(a.id.trim_end_matches(".desktop")));
             let words = |s: &str| format!(" {s} ").contains(&format!(" {n} "));
@@ -91,6 +97,10 @@ impl Apps {
             else { 9 }
         };
         self.0.iter().map(|a| (score(a), a.name.len(), a)).filter(|s| s.0 < 9).min_by_key(|s| (s.0, s.1)).map(|s| s.2)
+    }
+
+    pub fn prism(&self) -> Option<&App> {
+        self.0.iter().find(|a| a.id.to_lowercase().contains("prismlauncher"))
     }
 
     fn default_for(&self, category: &str) -> Option<&App> {
@@ -189,6 +199,10 @@ impl App {
     }
 
     pub fn launch(&self) -> std::io::Result<()> {
+        self.launch_with(&[])
+    }
+
+    pub fn launch_with(&self, args: &[&str]) -> std::io::Result<()> {
         // Field codes (%u, %F, ...) stand for files, and there are none.
         let mut cmd = String::new();
         let mut it = self.exec.chars();
@@ -206,15 +220,20 @@ impl App {
             let t = std::env::var("TERMINAL").unwrap_or_else(|_| "xdg-terminal-exec".into());
             cmd = if t == "xdg-terminal-exec" { format!("{t} {cmd}") } else { format!("{t} -e {cmd}") };
         }
-        spawn(&format!("exec {cmd}"))
+        run(&format!("exec {cmd} \"$@\""), args)
     }
 }
 
 /// Starts a command on its own, so it outlives this program.
 pub fn spawn(cmd: &str) -> std::io::Result<()> {
+    run(cmd, &[])
+}
+
+fn run(cmd: &str, args: &[&str]) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
     let mut child = Command::new("sh")
-        .args(["-c", cmd])
+        .args(["-c", cmd, "sh"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

@@ -19,6 +19,7 @@ mod media;
 mod net;
 mod pen;
 mod planner;
+mod prism;
 mod reflex;
 mod sites;
 mod step;

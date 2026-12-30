@@ -23,8 +23,9 @@ pub struct Package {
 /// Names as spoken; then packages in Arch's own repositories, on Flathub, and in the AUR.
 #[rustfmt::skip]
 const KNOWN: &[(&[&str], &str, &str, &str)] = &[
-    (&["minecraft", "minecraft launcher", "minecraft java"], "", "com.mojang.Minecraft", "minecraft-launcher"),
-    (&["prism launcher", "prism"], "prismlauncher", "org.prismlauncher.PrismLauncher", ""),
+    // Prism is in the official repositories, and starts instances by command.
+    (&["prism launcher", "prism", "minecraft", "minecraft launcher", "minecraft java"], "prismlauncher", "org.prismlauncher.PrismLauncher", ""),
+    (&["official minecraft launcher", "official minecraft", "mojang launcher"], "", "com.mojang.Minecraft", "minecraft-launcher"),
     (&["chrome", "google chrome"], "", "com.google.Chrome", "google-chrome"),
     (&["chromium"], "chromium", "org.chromium.Chromium", ""),
     (&["brave", "brave browser"], "", "com.brave.Browser", "brave-bin"),
@@ -102,6 +103,7 @@ pub fn find(name: &str) -> Option<Package> {
     let helper = ["paru", "yay"].into_iter().find(|h| has(h));
     let pacman = |p: &str| has("pacman") && ok("pacman", &["-Si", "--", p]);
     let known = KNOWN.iter().find(|k| k.0.contains(&name));
+    let title = if known.is_some_and(|k| k.1 == "prismlauncher") { "Prism Launcher".to_string() } else { title };
     const USERS: &str = "It is made by a user and not checked by Arch";
     if let Some((_, repo, flat, aur)) = known {
         if !repo.is_empty() && pacman(repo) {

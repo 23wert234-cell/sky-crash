@@ -250,6 +250,9 @@ impl Engine {
             if let Some((name, open)) = crate::install::wanted(goal).filter(|_| shortcut.is_none()) {
                 return self.install(&name, open, &title, stop, &mut r);
             }
+            if let Some(done) = crate::prism::wanted(goal).filter(|_| shortcut.is_none()).map(|w| self.minecraft(w, &title, &apps, stop, &mut r)).transpose()?.flatten() {
+                return Ok(done);
+            }
             let quick = shortcut.and_then(reflex::shortcut_steps).or_else(|| reflex::parse(goal, &apps, &self.cfg));
             if let Some(steps) = quick {
                 r.first_action = t0.elapsed().as_secs_f64();
@@ -405,6 +408,55 @@ impl Engine {
             }
         }
         r
+    }
+
+    /// Starts an instance in Prism Launcher. None when Prism is not there, or this is about something else.
+    fn minecraft(&self, w: crate::prism::Wish, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<Option<String>> {
+        use crate::prism::{instances, pick, Wish};
+        let Some(app) = apps.prism() else { return Ok(None) };
+        let all = instances();
+        let names = || all.iter().take(4).map(|i| i.name.as_str()).collect::<Vec<_>>().join(", ");
+        let one = match &w {
+            Wish::Latest if all.is_empty() => {
+                app.launch()?;
+                return Ok(Some("There is no instance in Prism Launcher yet. I opened it, so you can add one".into()));
+            }
+            Wish::Latest if all.len() > 1 && all[0].last == 0 => return Ok(Some(format!("Which one? You have {}", names()))),
+            Wish::Latest => &all[0],
+            Wish::Named { name, sure } => match pick(&all, name) {
+                Some(i) => i,
+                None if *sure && !all.is_empty() => bail!("I can't find an instance called {name}. You have {}", names()),
+                None => return Ok(None),
+            },
+        };
+        r.say = None;
+        let game = || {
+            let w = self.desk().active_window();
+            let (class, name) = (w.class.to_lowercase(), w.title.to_lowercase());
+            let browser = ["firefox", "chrom", "brave", "zen", "librewolf", "vivaldi", "edge", "opera"].iter().any(|b| class.contains(b));
+            class.contains("minecraft") || (name.starts_with("minecraft") && !browser && !class.contains("prism") && !w.is_terminal())
+        };
+        // A game that is already in front says nothing about the one started now.
+        let before = game();
+        if before && w == Wish::Latest {
+            return Ok(Some("Minecraft is already running".into()));
+        }
+        self.hud.show(Mode::Acting, title, &format!("starting {} in Prism Launcher", one.name));
+        app.launch_with(&["--launch", &one.id])?;
+        r.steps.push(format!("launch {} in Prism Launcher", one.name));
+        if before {
+            return Ok(Some(format!("I started {} in Prism Launcher, next to the game that is already open", one.name)));
+        }
+        // Large modpacks take minutes to show a window.
+        let end = Instant::now() + Duration::from_secs(120);
+        while Instant::now() < end {
+            halted(stop)?;
+            if game() {
+                return Ok(Some(format!("{} is running", one.name)));
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        Ok(Some(format!("I started {} in Prism Launcher, but its window has not come up yet", one.name)))
     }
 
     fn install(&self, name: &str, open: bool, title: &str, stop: &Stop, r: &mut Report) -> Result<String> {

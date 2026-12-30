@@ -59,6 +59,10 @@ do = "open firefox and go to github.com"
 - "Search for how many blocks are in a beacon" searches the web in a new tab, whatever page is open. Name a site to search it ("search youtube for canoes"), or say "search here for …" for the page in front.
 - "Install spotify", "install blender and open it": from your distribution's repositories, Flathub, or the AUR through paru or yay. It asks first, then runs in a terminal window where you type your own password.
 
+### Minecraft
+
+With [Prism Launcher](https://prismlauncher.org) installed, "play minecraft" or "open minecraft and launch the game" starts the instance you played last, and "launch my skyblock instance" starts that one. "Open minecraft" only opens Prism, and "install minecraft" installs Prism. For Mojang's own launcher, say "install the official minecraft launcher".
+
 ### Things it makes
 
 With the [maker model](#the-maker-model) running:
