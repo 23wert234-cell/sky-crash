@@ -17,6 +17,7 @@ mod media;
 mod net;
 mod planner;
 mod reflex;
+mod sites;
 mod step;
 
 use clap::{Parser, Subcommand};

@@ -37,6 +37,8 @@ pub struct Engine {
     apps: RwLock<Apps>,
     /// Where a pending question wants its answer.
     asked: Mutex<Option<Sender<bool>>>,
+    /// The last click changed nothing on the screen.
+    dull: AtomicBool,
     /// Listens for a spoken yes or no; set by the daemon.
     pub hear_answer: OnceLock<HearAnswer>,
 }
@@ -155,6 +157,7 @@ impl Engine {
             apps: RwLock::new(Apps::load()),
             desk: RwLock::new(Arc::new(desk)),
             asked: Mutex::new(None),
+            dull: AtomicBool::new(false),
             hear_answer: OnceLock::new(),
             cfg,
             hud,
@@ -234,6 +237,7 @@ impl Engine {
     pub fn run(&self, goal: &str, stop: &Stop) -> Report {
         let t0 = Instant::now();
         let mut r = Report::default();
+        self.dull.store(false, Ordering::SeqCst);
         let title = goal.trim().to_string();
         self.hud.show(Mode::Thinking, &title, "");
         let apps = self.apps.read().unwrap_or_else(|e| e.into_inner());
@@ -249,7 +253,7 @@ impl Engine {
                     halted(stop)?;
                     self.hud.show(Mode::Acting, &title, &s.show());
                     // The user's own shortcuts were approved when they wrote them.
-                    match self.perform(s, goal, &apps, stop, shortcut.is_some(), rest || i + 1 < last) {
+                    match self.perform(s, goal, &apps, stop, shortcut.is_some(), rest || i + 1 < last || matches!(s, Step::Goto(_))) {
                         Err(e) if last == 1 && e.downcast_ref::<Elsewhere>().is_some() => {
                             // No player answers, so press its button on the screen.
                             let what = format!("Click the \"{}\" button of the player", if matches!(s, Step::Media("Pause")) { "Pause" } else { "Play" });
@@ -276,6 +280,20 @@ impl Engine {
             if is_question(goal) && r.steps.is_empty() {
                 return self.pursue(goal, &title, &apps, stop, &mut r, t0);
             }
+            if let Some(name) = reflex::unknown_place(goal) {
+                // A page or tab with that name on the screen comes first; otherwise it is a website.
+                let jpeg = lock(&self.scaler).planner(&self.shot()?, 1280)?;
+                r.plans += 1;
+                if !self.planner.sees(&format!("a link, tab or button that says \"{name}\""), &jpeg)? {
+                    let s = Step::Goto(reflex::first_result(&name));
+                    self.hud.show(Mode::Acting, &title, &format!("open the {name} website"));
+                    self.perform(&s, goal, &apps, stop, false, true)?;
+                    r.steps.push(s.show());
+                    if !reflex::is_long(goal) {
+                        return Ok("Done".into());
+                    }
+                }
+            }
             if r.steps.is_empty() {
                 let (steps, more) = reflex::head(goal, &apps, &self.cfg);
                 for s in steps.iter().filter(|_| more) {
@@ -290,11 +308,14 @@ impl Engine {
             }
             // Something was started, or it is plainly a task: see it through on the screen.
             let parts = reflex::parts(goal);
+            // Parts that are all about the screen in front are quicker with the planner, and checked after.
             if (!r.steps.is_empty() || (parts.is_none() && reflex::is_task(goal))) && self.agent.ready() {
                 return self.work(goal, &title, &apps, stop, &mut r);
             }
             let Some(parts) = parts.filter(|_| r.steps.is_empty()) else {
+                let begun = !r.steps.is_empty();
                 return match self.pursue(goal, &title, &apps, stop, &mut r, t0) {
+                    Ok(t) if t == "Done" && (begun || reflex::is_long(goal)) => self.confirm_done(goal, &title, &apps, stop, &mut r, t0),
                     // The planner is stuck; the larger model may still know the way.
                     Err(e) if e.downcast_ref::<Halt>().is_none() && self.agent.ready() => self.work(goal, &title, &apps, stop, &mut r),
                     done => done,
@@ -327,12 +348,22 @@ impl Engine {
                     }
                 }
             }
+            if last == "Done" && parts.len() > 1 {
+                return self.confirm_done(goal, &title, &apps, stop, &mut r, t0);
+            }
             Ok(last)
         })();
         self.desk().release_all();
         r.seconds = t0.elapsed().as_secs_f64();
         match result {
             Ok(text) => {
+                // A click that did nothing is not a job done.
+                let clicked = r.steps.last().is_some_and(|s| s.contains("click"));
+                let text = if text == "Done" && clicked && self.dull.load(Ordering::SeqCst) {
+                    "I clicked it, but nothing on the screen changed".into()
+                } else {
+                    text
+                };
                 self.hud.show(Mode::Done, &text, &title);
                 match r.say.take() {
                     _ if text != "Done" => self.voice.say(&text),
@@ -461,6 +492,34 @@ impl Engine {
         bail!("I ran out of tries for that")
     }
 
+    /// The planner calls a task done once its steps are taken. Look whether the screen agrees, and
+    /// give it one more try when it does not.
+    fn confirm_done(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report, t0: Instant) -> Result<String> {
+        for again in [false, true] {
+            self.settle(stop)?;
+            self.hud.show(Mode::Thinking, title, "checking the result");
+            let jpeg = lock(&self.scaler).planner(&self.shot()?, 1024)?;
+            r.plans += 1;
+            if self.agent.ready() {
+                let title_now = self.desk().active_window().title;
+                return match self.agent.finished(goal, &title_now, &jpeg)? || self.planner.finished(goal, &jpeg)? {
+                    true => Ok("Done".into()),
+                    false => self.work(goal, title, apps, stop, r),
+                };
+            }
+            if self.planner.finished(goal, &jpeg)? {
+                return Ok("Done".into());
+            }
+            let known = r.steps.len();
+            // Clicking again could buy or send something twice; going somewhere again is harmless.
+            let harmless = r.steps.iter().all(|s| ["goto ", "open ", "scroll ", "switch "].iter().any(|p| s.starts_with(p)));
+            if again || !harmless || self.pursue(goal, title, apps, stop, r, t0)? != "Done" || r.steps.len() == known {
+                break;
+            }
+        }
+        Ok("I did the steps, but I can't tell from the screen whether it worked".into())
+    }
+
     /// Gets a launcher or a web game going, once it has loaded.
     fn press_play(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<String> {
         let game = r.steps.last().and_then(|s| s.split_once("%5Cplay+")).map(|s| s.1.trim_end_matches("+online").replace('+', " "));
@@ -563,9 +622,15 @@ impl Engine {
     /// Gives the whole task to the larger model: look, one action, look again.
     fn work(&self, goal: &str, title: &str, apps: &Apps, stop: &Stop, r: &mut Report) -> Result<String> {
         let names = apps.names();
-        let mut past: Vec<Turn> = r.steps.iter().map(|s| Turn { reply: format!("<think>First step.</think>\n<action>{}</action>", started(s)), note: String::new() }).collect();
+        let mut past: Vec<Turn> = r.steps.iter().map(|s| before_that(s)).collect();
         let mut allowed: Vec<String> = vec![];
         let (mut same, mut last) = (0, None);
+        // The title at the last look, and whether "finished" was doubted.
+        let (mut seen, mut doubted, mut click) = (None::<String>, false, true);
+        let answer = is_question(goal);
+        let (mut pressed, mut repeats, mut waits) = (vec![], 0, 0);
+        // What to search for, and the pages it was already typed on.
+        let (query, mut typed) = (reflex::search_words(goal), Vec::<String>::new());
         for _ in 0..self.cfg.agent.max_steps {
             halted(stop)?;
             let doing = r.steps.last().cloned().unwrap_or_default();
@@ -577,39 +642,116 @@ impl Engine {
                 (s.sharp(&shot, win.rect.as_ref(), self.cfg.agent.image_width)?, s.thumb(&shot)?)
             };
             r.plans += 1;
-            let (thought, act, reply) = self.agent.next(goal, &names, &past, &view.jpeg)?;
+            // A new page is where a task ends. Without this look, the model goes on clicking there.
+            if !answer && seen.as_ref().is_some_and(|t| *t != win.title) && self.agent.finished(goal, &win.title, &view.jpeg)? {
+                return Ok("Done".into());
+            }
+            // Searching was the last thing asked for, and a results page has come up.
+            if reflex::ends_with_search(goal) && typed.last().is_some_and(|t| *t != win.title) {
+                return Ok("Done".into());
+            }
+            seen = Some(win.title.clone());
+            let (thought, act, reply) = self.agent.next(goal, &win.title, &names, &past, &view.jpeg, click)?;
+            click = true;
             halted(stop)?;
-            same = if last.as_ref() == Some(&act) && act != Act::Wait { same + 1 } else { 0 };
+            same = if last.as_ref().is_some_and(|l| alike(l, &act)) { same + 1 } else { 0 };
+            if same == 1 && !answer && self.agent.finished(goal, &win.title, &view.jpeg)? {
+                return Ok("Done".into());
+            }
+            // The same click again: the page is still on its way, or a text field is waiting for text.
+            if same >= 1 && matches!(act, Act::Mouse(..)) {
+                std::thread::sleep(Duration::from_millis(1200));
+                if diff(&before, &self.settle(stop)?) >= 0.002 {
+                    last = None;
+                } else {
+                    click = false;
+                    past.push(Turn { reply, note: "That was already clicked. If it is a text field, use Type on it with the text, ending with \\n to submit it.".into() });
+                }
+                continue;
+            }
             if same >= 3 {
                 bail!("I'm stuck: the same step keeps doing nothing");
             }
             last = Some(act.clone());
+            if !matches!(act, Act::Wait) {
+                waits = 0;
+            }
             let mut shown = describe(&act, &thought);
             self.hud.show(Mode::Acting, title, &shown);
             let mut note = String::new();
             let step = match act {
+                Act::Finished(_) if !answer && !doubted && !self.agent.finished(goal, &win.title, &view.jpeg)? => {
+                    doubted = true;
+                    past.push(Turn { reply, note: format!("The screen does not show that all of \"{goal}\" is done. Do what is still missing.") });
+                    continue;
+                }
                 Act::Finished(t) => return Ok(if t.trim().is_empty() { "Done".into() } else { t }),
                 Act::CallUser(t) => bail!(Halt(t)),
+                Act::Wait if waits >= 3 => {
+                    if waits >= 6 {
+                        bail!("I'm stuck: I waited, but nothing more happened");
+                    }
+                    waits += 1;
+                    // Whatever was typed may have gone nowhere.
+                    typed.clear();
+                    past.push(Turn { reply, note: "Everything has loaded; waiting longer changes nothing. Take the next step.".into() });
+                    continue;
+                }
                 Act::Wait => {
+                    waits += 1;
                     std::thread::sleep(Duration::from_millis(1200));
                     None
                 }
                 Act::Mouse(g, p) => {
-                    let at = view.to_screen(p.0, p.1);
+                    let mut at = view.to_screen(p.0, p.1);
                     if g != Gesture::Hover {
-                        let label = lock(&self.scaler).closeup(&shot, at.0, at.1).and_then(|j| self.planner.label(&j));
+                        let mut label = lock(&self.scaler).closeup(&shot, at.0, at.1).and_then(|j| self.planner.label(&j));
                         // Judge a click by what is really under it, and by what the model says it is.
                         let what = format!("Click \"{}\"", label.as_deref().unwrap_or(&thought).trim_matches(['"', '.']));
                         let named: String = thought.split('"').skip(1).step_by(2).collect::<Vec<_>>().join(" ");
                         let q = risk(&Step::Mouse(g, what.clone()), goal, &win).or_else(|| risk(&Step::Mouse(g, format!("Click \"{named}\"")), goal, &win));
-                        if let Some(q) = q.filter(|q| self.cfg.safety.confirm && !allowed.contains(q)) {
+                        let harmless = label.as_deref().is_ok_and(|l| searches(l) || (query.is_some() && submits_search(l, &thought)));
+                        if let Some(q) = q.filter(|q| self.cfg.safety.confirm && !harmless && !allowed.contains(q)) {
                             self.ask(&q, stop)?;
                             allowed.push(q);
                         }
+                        // Cookie notices usually offer a way to say no right beside "Accept".
+                        let consent = label.as_deref().is_ok_and(|l| {
+                            let l = crate::apps::clean(l);
+                            l.starts_with("accept") || ["allow all", "allow all cookies", "agree to all"].contains(&l.as_str())
+                        });
+                        if consent && !goal.to_lowercase().contains("accept") {
+                            if let Some((p, l)) = self.decline(&shot, &win)? {
+                                (at, label) = (p, Ok(l));
+                            }
+                        }
+                        // The same button once more, even with other steps in between, would add or send twice.
+                        let name = label.as_deref().map(crate::apps::clean).unwrap_or_default();
+                        let twice = pressed.iter().any(|(old, l, q): &(Vec<u8>, String, (f64, f64))| {
+                            let same = (q.0 - at.0).abs() < 40.0 && (q.1 - at.1).abs() < 16.0;
+                            same && ((counts(l) && counts(&name)) || diff(old, &before) < 0.002)
+                        });
+                        if twice && !["times", "twice", "again"].iter().any(|w| goal.contains(w)) {
+                            if !answer && self.agent.finished(goal, &win.title, &view.jpeg)? {
+                                return Ok("Done".into());
+                            }
+                            repeats += 1;
+                            if repeats >= 3 {
+                                bail!("I did what I could, but I can't tell from the screen whether it worked");
+                            }
+                            click = false;
+                            past.push(Turn { reply, note: format!("Not pressed: \"{name}\" was already pressed, and that worked. Do what comes next, or use Finished when nothing is left.") });
+                            continue;
+                        }
+                        pressed.push((before.clone(), name, at));
                         if let Ok(l) = label {
                             shown = format!("click \"{}\"", l.trim_matches(['"', '.']));
                         }
                     }
+                    // The model finds search fields, and then forgets to type. The words are known.
+                    let words = query.as_ref().filter(|_| g == Gesture::Click && typed.len() < 3 && typed.iter().all(|t| *t == win.title));
+                    let words = words.filter(|_| is_search(&shown, &thought) && !win.is_terminal()).cloned();
+                    let title_now = win.title.clone();
                     self.hand(stop, win, |h| {
                         h.glide(at.0, at.1)?;
                         match g {
@@ -618,6 +760,18 @@ impl Engine {
                             g => h.click(g == Gesture::Right, 1),
                         }
                     })?;
+                    if let Some(q) = words {
+                        std::thread::sleep(Duration::from_millis(500));
+                        halted(stop)?;
+                        let desk = self.desk();
+                        desk.press(&Chord::parse("ctrl+a")?)?;
+                        desk.type_text(&q, &|| stop.load(Ordering::SeqCst)).map_err(|e| halted(stop).err().unwrap_or(e))?;
+                        std::thread::sleep(Duration::from_millis(200));
+                        desk.press(&Chord::parse("enter")?)?;
+                        typed.push(title_now);
+                        r.steps.push(std::mem::replace(&mut shown, format!("search for \"{q}\"")));
+                        note = format!("'{q}' was typed there and submitted.");
+                    }
                     None
                 }
                 Act::Drag(a, b) => {
@@ -636,8 +790,45 @@ impl Engine {
                 }
                 Act::Scroll(n) => Some(Step::Scroll(n)),
                 Act::Type(t) => Some(Step::Write(t)),
+                Act::Fill(p, t) => {
+                    let at = view.to_screen(p.0, p.1);
+                    let send = t.ends_with('\n');
+                    let text = t.trim_end().to_string();
+                    let field = "the field".to_string();
+                    if let Some(q) = risk(&Step::TypeInto { text: text.clone(), field, enter: send }, goal, &win).filter(|q| self.cfg.safety.confirm && !allowed.contains(q)) {
+                        self.ask(&q, stop)?;
+                        allowed.push(q);
+                    }
+                    // Emptying is for fields only: in a document or a terminal it would destroy work.
+                    let empty = send && !win.is_terminal() && !is_document(&win);
+                    self.hand(stop, win, |h| {
+                        h.glide(at.0, at.1)?;
+                        h.click(false, 1)
+                    })?;
+                    // Search fields often open into a larger one.
+                    std::thread::sleep(Duration::from_millis(250));
+                    let desk = self.desk();
+                    if empty {
+                        desk.press(&Chord::parse("ctrl+a")?)?;
+                    }
+                    desk.type_text(&text, &|| stop.load(Ordering::SeqCst)).map_err(|e| halted(stop).err().unwrap_or(e))?;
+                    if send {
+                        std::thread::sleep(Duration::from_millis(150));
+                        desk.press(&Chord::parse("enter")?)?;
+                    }
+                    None
+                }
+                Act::Keys(k) if same > 0 && k.eq_ignore_ascii_case("ctrl+a") => {
+                    note = "It is already selected. Use Type on the field now, with the text that belongs there.".into();
+                    None
+                }
                 Act::Keys(k) => match Chord::parse(&k) {
                     // Desktop shortcuts are the user's own, and unknown to the model.
+                    // Closing something is the user's decision.
+                    Ok(_) if ["ctrl+w", "ctrl+shift+w", "ctrl+q", "alt+f4"].contains(&k.to_lowercase().as_str()) && !["close", "quit", "exit"].iter().any(|w| goal.to_lowercase().contains(w)) => {
+                        note = "Not pressed: nothing may be closed. Go on with the task on this page.".into();
+                        None
+                    }
                     Ok(c) if c.mods & crate::keys::SUPER == 0 => Some(Step::Press(k)),
                     _ => {
                         note = format!("The keys {k} cannot be pressed here.");
@@ -652,19 +843,45 @@ impl Engine {
                         None
                     }
                 },
+                // A web search would leave the site the task is about.
+                Act::Search(q) if r.steps.first().is_some_and(|s| s.starts_with("goto ")) => {
+                    note = format!("Not searched: that would leave this website. Use Type on the search field of this page with '{q}\\n', or go on with what is here.");
+                    None
+                }
                 Act::Search(q) => Some(Step::Goto(reflex::first_result(&q))),
             };
             if let Some(s) = &step {
                 self.perform(s, goal, apps, stop, false, true)?;
             }
             r.steps.push(shown);
-            let after = self.settle(stop)?;
+            let mut after = self.settle(stop)?;
+            // Many pages only start to change a moment after the click.
+            let end = Instant::now() + Duration::from_millis(1500);
+            while diff(&before, &after) < 0.002 && note.is_empty() && Instant::now() < end {
+                halted(stop)?;
+                std::thread::sleep(Duration::from_millis(120));
+                after = self.thumb()?;
+                if diff(&before, &after) >= 0.002 {
+                    after = self.settle(stop)?;
+                }
+            }
             if note.is_empty() && diff(&before, &after) < 0.0005 {
                 note = "Nothing on the screen has changed after that.".into();
             }
             past.push(Turn { reply, note });
         }
         bail!("That took too many steps, so I stopped")
+    }
+
+    /// The button of a cookie notice that refuses, when there is one, and what it says.
+    fn decline(&self, shot: &Shot, win: &Window) -> Result<Option<((f64, f64), String)>> {
+        let view = lock(&self.scaler).sharp(shot, win.rect.as_ref(), self.cfg.planner.click_width)?;
+        let (x, y) = self.planner.find("Click the button that rejects cookies or allows only necessary ones", &view.jpeg)?;
+        let at = view.to_screen(x, y);
+        let label = self.planner.label(&lock(&self.scaler).closeup(shot, at.0, at.1)?)?;
+        let l = label.to_lowercase();
+        let no = ["reject", "decline", "necessary", "essential", "refuse", "deny", "disagree", "required only", "do not accept"].iter().any(|w| l.contains(w));
+        Ok(no.then_some((at, label)))
     }
 
     /// Lends out the mouse for a moment, under the same rules as every other click.
@@ -693,6 +910,47 @@ impl Engine {
             }
         }
         Ok(last)
+    }
+
+    /// After opening an address: waits until the page is really there.
+    fn loaded(&self, before: &Window, url: &str, stop: &Stop) -> Result<()> {
+        let host = url.split("://").last().unwrap_or(url).split(['/', '?']).next().unwrap_or(url).trim_start_matches("www.");
+        let name = crate::apps::clean(host.rsplit('.').nth(1).unwrap_or(host)).replace(' ', "");
+        let (start, mut changed, mut raised) = (Instant::now(), false, false);
+        while start.elapsed() < Duration::from_secs(15) {
+            halted(stop)?;
+            let w = self.desk().active_window();
+            changed |= w.title != before.title || w.class != before.class;
+            let title = w.title.to_lowercase();
+            let page = title.rsplit_once([' ', '\u{a0}']).map_or("", |_| title.split(" — ").next().unwrap_or("").trim());
+            // Until a page has a title of its own, the browser shows its name, the address or nothing.
+            let blank = !["—", " - "].iter().any(|d| title.contains(d)) || page.is_empty() || page.contains(&format!("{host}/"))
+                || ["new tab", "untitled", "loading", "about:blank"].iter().any(|b| page.starts_with(b));
+            if changed && !blank {
+                if ["problem loading page", "server not found", "this site can’t be reached", "this site can't be reached"].iter().any(|b| title.contains(b)) {
+                    bail!("{host} can't be reached");
+                }
+                if ["human verification", "just a moment", "attention required", "are you a robot", "security check"].iter().any(|b| title.contains(b)) {
+                    bail!("{host} wants to check that you are human. Please do that, then ask me again");
+                }
+                self.settle(stop)?;
+                return Ok(());
+            }
+            // The browser may be on another workspace, and stay there.
+            if !changed && !raised && start.elapsed() > Duration::from_millis(1500) {
+                raised = true;
+                if let Some(b) = default_browser() {
+                    self.desk().focus(&b).ok();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        // It was already open, or it has an unusual title.
+        let title = crate::apps::clean(&self.desk().active_window().title).replace(' ', "");
+        if changed || title.contains(&name) {
+            return Ok(());
+        }
+        bail!("I opened {host}, but the page has not appeared")
     }
 
     /// After starting something: waits for a new focused window, then for it to finish drawing.
@@ -739,7 +997,7 @@ impl Engine {
                     .map(|mut c| std::thread::spawn(move || c.wait()))
                     .context("could not run xdg-open")?;
                 if more {
-                    self.arrive(&win, stop)?;
+                    self.loaded(&win, &url, stop)?;
                 }
             }
             Step::Mouse(g, what) => {
@@ -857,7 +1115,7 @@ impl Engine {
         // Nothing risky was asked for, or it was already agreed to. Make sure a near miss is not either.
         if self.cfg.safety.confirm && g != Gesture::Hover && risk(&Step::Mouse(g, what.into()), "", &hands.window).is_none() {
             let label = lock(&self.scaler).closeup(&shot, p.0, p.1).and_then(|j| self.planner.label(&j)).unwrap_or_default();
-            if let Some(q) = risk(&Step::Mouse(g, format!("Click \"{}\"", label.trim_matches(['"', '.']))), "", &hands.window) {
+            if let Some(q) = risk(&Step::Mouse(g, format!("Click \"{}\"", label.trim_matches(['"', '.']))), "", &hands.window).filter(|_| !searches(&label) && !submits_search(&label, what)) {
                 self.ask(&q, hands.stop)?;
             }
         }
@@ -866,6 +1124,17 @@ impl Engine {
             Gesture::Hover => {}
             Gesture::Double => hands.click(false, 2)?,
             g => hands.click(g == Gesture::Right, 1)?,
+        }
+        if g != Gesture::Hover {
+            let before = lock(&self.scaler).thumb(&shot)?;
+            let end = Instant::now() + Duration::from_millis(1200);
+            let mut same = true;
+            while same && Instant::now() < end {
+                halted(hands.stop)?;
+                std::thread::sleep(Duration::from_millis(50));
+                same = self.desk().active_window().title == hands.window.title && diff(&before, &self.thumb()?) < 0.0002;
+            }
+            self.dull.store(same, Ordering::SeqCst);
         }
         Ok(p)
     }
@@ -876,6 +1145,7 @@ impl Engine {
         *lock(&self.asked) = Some(tx.clone());
         let k = &self.cfg.hotkeys;
         self.hud.show(Mode::Confirm, question, &format!("{} to allow · {} to cancel", pretty(&k.listen), pretty(&k.stop)));
+        eprintln!("asked: {question}");
         self.voice.say(question);
         let heard = Stop::default();
         let _guard = SetOnDrop(heard.clone());
@@ -906,6 +1176,14 @@ impl Engine {
     }
 }
 
+/// The window name of the browser that opens links, such as "firefox".
+fn default_browser() -> Option<String> {
+    let o = std::process::Command::new("xdg-settings").args(["get", "default-web-browser"]).output().ok()?;
+    let s = String::from_utf8_lossy(&o.stdout).trim().trim_end_matches(".desktop").to_lowercase();
+    let s = s.rsplit('.').next()?.to_string();
+    (!s.is_empty()).then_some(s)
+}
+
 /// A step already taken, in the larger model's own words.
 fn started(step: &str) -> String {
     let q = |s: &str| s.replace(['\\', '\''], "");
@@ -916,12 +1194,54 @@ fn started(step: &str) -> String {
     }
 }
 
+/// What the planner already did, as the larger model's own memory.
+fn before_that(step: &str) -> Turn {
+    let thought: String = match started(step).as_str() {
+        "Wait()" => format!("Already done, not to be done again: {}", step.replace(['<', '>'], "")),
+        _ => "First step.".into(),
+    };
+    Turn { reply: format!("<think>{thought}</think>\n<action>{}</action>", started(step)), note: String::new() }
+}
+
+/// A search box read back as "submit search" sends nothing to anyone.
+fn searches(label: &str) -> bool {
+    let l = label.to_lowercase();
+    l.contains("search") && !["delete", "remove", "clear", "pay", "buy", "send", "erase"].iter().any(|w| l.contains(w))
+}
+
+/// The button of a search box may say no more than "Submit".
+fn submits_search(label: &str, aim: &str) -> bool {
+    ["submit", "submit button"].contains(&crate::apps::clean(label).as_str()) && aim.to_lowercase().contains("search")
+}
+
+/// Whether a click goes to a search field, or to the icon that opens one.
+fn is_search(label: &str, thought: &str) -> bool {
+    let (l, t) = (label.to_lowercase(), thought.to_lowercase());
+    let named = ["search", "looking for", "magnif"].iter().any(|w| l.contains(w)) && !l.contains("result");
+    named || ["search bar", "search field", "search box", "search icon", "search input", "search function", "search button"].iter().any(|w| t.contains(w))
+}
+
+/// Buttons where a second press does something a second time.
+fn counts(label: &str) -> bool {
+    label.split(' ').any(|w| ["add", "buy", "order", "send", "submit", "post", "pay", "like", "subscribe", "follow", "delete", "remove", "download", "upvote", "reply"].contains(&w))
+}
+
+/// Whether two actions come to the same thing. Clicks a hair apart do.
+fn alike(a: &Act, b: &Act) -> bool {
+    match (a, b) {
+        (Act::Wait, _) => false,
+        (Act::Fill(p, t), Act::Fill(q, u)) => t == u && (p.0 - q.0).abs() < 0.03 && (p.1 - q.1).abs() < 0.015,
+        (Act::Mouse(g, p), Act::Mouse(h, q)) => g == h && (p.0 - q.0).abs() < 0.03 && (p.1 - q.1).abs() < 0.015,
+        _ => a == b,
+    }
+}
+
 /// What the HUD shows for an action.
 fn describe(a: &Act, thought: &str) -> String {
     match a {
         Act::Mouse(..) | Act::Drag(..) => thought.chars().take(90).collect(),
         Act::Scroll(n) => Step::Scroll(*n).show(),
-        Act::Type(t) => format!("type \"{}\"", t.trim_end()),
+        Act::Type(t) | Act::Fill(_, t) => format!("type \"{}\"", t.trim_end()),
         Act::Keys(k) => format!("press {k}"),
         Act::Open(n) => format!("open {n}"),
         Act::Search(q) => format!("look up {q}"),
@@ -1040,6 +1360,12 @@ fn risk(s: &Step, goal: &str, win: &Window) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn searching_is_harmless() {
+        assert!(searches("Submit the search") && !searches("Submit order") && !searches("Delete search history"));
+        assert!(submits_search("Submit", "Click the search input box") && !submits_search("Submit", "Click the \"Send\" button"));
+    }
 
     #[test]
     fn risky_steps_ask_first() {

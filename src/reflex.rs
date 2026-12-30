@@ -4,7 +4,7 @@
 use crate::apps::Apps;
 use crate::config::{Config, Shortcut};
 use crate::dexter::Gesture;
-use crate::planner::site;
+use crate::sites::{self, home as site};
 use crate::step::{Desktop, Step};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -77,6 +77,56 @@ pub fn parse(said: &str, apps: &Apps, cfg: &Config) -> Option<Vec<Step>> {
     parts.iter().map(|p| one(p, apps, cfg)).collect()
 }
 
+/// "Search for qwen 4 on hugging face", "search github for dotfiles", "go to youtube and look up
+/// canoes": straight to the site's own results.
+fn site_search(s: &str) -> Option<Step> {
+    // Wikipedia's own search goes straight to an article of that name.
+    static WIKI: OnceLock<Regex> = OnceLock::new();
+    let wiki = WIKI.get_or_init(|| {
+        Regex::new(r"^(?:(?:go to|open|visit|on) wikipedia (?:and |then |and then )?(?:open|read|show me|go to|find|search for|look up) (?:the )?(?P<a>.+?)(?: article| page)|(?:open|read|show me|go to|find) (?:the )?(?P<b>.+?)(?: article| page)? (?:on|in|from) wikipedia)$").expect("valid")
+    });
+    if let Some(q) = wiki.captures(s).and_then(|c| c.name("a").or(c.name("b"))).filter(|q| !q.as_str().contains(" and ")) {
+        return sites::search("wikipedia", q.as_str()).map(Step::Goto);
+    }
+    static RE: OnceLock<[Regex; 3]> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        const GO: &str = r"(?:go to|go on|go onto|open|visit|navigate to|browse to|head to|on|in|use)";
+        const FIND: &str = r"(?:search it for|search for|search up|search|look up|look for|find me|find)";
+        [
+            format!(r"^{GO} (?P<site>.+?) (?:(?:and then|and|then|to) )?{FIND} (?P<q>.+)$"),
+            r"^(?:search|look on|look in|look through) (?P<site>.+?) for (?P<q>.+)$".into(),
+            format!(r"^{FIND} (?P<q>.+) (?:on|in|at|from) (?P<site>.+?)$"),
+        ]
+        .map(|r| Regex::new(&r).expect("valid"))
+    });
+    re.iter().find_map(|r| {
+        let c = r.captures(s)?;
+        let q = ["a ", "an ", "the ", "some ", "me ", "for "].iter().fold(&c["q"], |q, p| q.strip_prefix(p).unwrap_or(q));
+        let q = ["video about ", "videos about ", "video of ", "videos of ", "model called ", "repo called "].iter().fold(q, |q, p| q.strip_prefix(p).unwrap_or(q));
+        // Words that point at the screen are not something to search for.
+        // What follows "and" may be the next step: "search for qwen 4 and open the first one".
+        let more = q.split(" and ").skip(1).any(|p| VERBS.contains(&p.split(' ').next().unwrap_or("")));
+        let vague = more || ["it", "that", "this", "something", "them"].contains(&q) || format!(" {q} ").contains(" then ");
+        sites::search(&c["site"], q).filter(|_| !vague).map(Step::Goto)
+    })
+}
+
+/// "Go to X" where X is no site we know. It may be a page on the screen, or a website.
+pub fn unknown_place(said: &str) -> Option<String> {
+    let first = norm(split(said).first()?);
+    let p = ["go to ", "visit ", "navigate to ", "browse to "].iter().find_map(|p| first.strip_prefix(p))?;
+    let web = [" website", " web site", " homepage"].iter().find_map(|w| p.strip_suffix(w));
+    let p = web.unwrap_or(p);
+    const HERE: &[&str] = &[
+        "page", "tab", "tabs", "settings", "menu", "section", "cart", "checkout", "top", "bottom", "next", "previous", "back", "home",
+        "folder", "file", "downloads", "documents", "pictures", "desktop", "workspace", "window", "link", "first", "last", "line", "bed",
+    ];
+    let w: Vec<&str> = p.split(' ').collect();
+    let known = one(&first, &Apps::default(), &Config::default()).is_some();
+    let named = web.is_some() || !["the", "my", "this", "that"].contains(&w[0]);
+    (!known && w.len() <= 4 && named && !w.iter().any(|w| HERE.contains(w))).then(|| p.strip_prefix("the ").unwrap_or(p).to_string())
+}
+
 /// Opening it is only the start: a game has to be running before "play tetris" is done.
 pub fn wants_running(said: &str, steps: &[Step]) -> bool {
     let n = norm(said);
@@ -110,7 +160,38 @@ pub fn head(said: &str, apps: &Apps, cfg: &Config) -> (Vec<Step>, bool) {
 fn split(said: &str) -> Vec<&str> {
     static SPLIT: OnceLock<Regex> = OnceLock::new();
     let re = SPLIT.get_or_init(|| Regex::new(r"(?i),?\s+(?:and then|then|and)\s+|,\s+").expect("valid"));
-    re.split(said.trim().trim_end_matches(['.', '!'])).map(str::trim).collect()
+    let said = said.trim().trim_end_matches(['.', '!']);
+    let v: Vec<&str> = re.split(said).map(str::trim).collect();
+    // "Go to hugging face and search for qwen 4" is one step, not two.
+    if let [a, b, ..] = v[..] {
+        let end = b.as_ptr() as usize + b.len() - said.as_ptr() as usize;
+        let start = a.as_ptr() as usize - said.as_ptr() as usize;
+        if site_search(&norm(&said[start..end])).is_some() {
+            let mut out = vec![&said[start..end]];
+            out.extend(&v[2..]);
+            return out;
+        }
+    }
+    v
+}
+
+/// What the user wants typed into a search field: "go to lego and search for castle, then ..." is castle.
+pub fn search_words(said: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| Regex::new(r"(?i)^(?:please )?(?:search it for|search for|search up|look up|look for|search (?:the |this )\S+ for|search)\s+(?:an? |the |some )?(.+)$").expect("valid"));
+    let part = split(said).into_iter().find_map(|p| re.captures(p)?.get(1).map(|m| m.as_str().to_string()))?;
+    let vague = ["it", "that", "this", "them"].contains(&norm(&part).as_str());
+    (!vague).then_some(part)
+}
+
+/// Nothing comes after the search.
+pub fn ends_with_search(said: &str) -> bool {
+    split(said).last().is_some_and(|p| search_words(p).is_some())
+}
+
+/// Whether it asks for more than one thing.
+pub fn is_long(said: &str) -> bool {
+    split(said).len() > 1
 }
 
 /// Whether this reads like a task of several steps rather than one thing to click.
@@ -124,11 +205,6 @@ pub fn is_task(said: &str) -> bool {
 /// Splits "open the filters, tick gluten free and apply" into its parts, so the planner gets one
 /// thing at a time. None unless every part is clearly an instruction of its own.
 pub fn parts(said: &str) -> Option<Vec<String>> {
-    const VERBS: &[&str] = &[
-        "open", "click", "tick", "untick", "check", "uncheck", "type", "write", "search", "press", "apply", "select", "choose", "pick",
-        "add", "remove", "go", "scroll", "save", "close", "send", "turn", "play", "pause", "copy", "paste", "switch", "set", "enable",
-        "disable", "submit", "start", "launch", "show", "hide", "expand", "zoom", "refresh", "delete", "put", "drag", "confirm",
-    ];
     let v: Vec<String> = split(said).into_iter().map(String::from).collect();
     // "it" and friends only make sense together with the part before.
     let alone = |p: &str| {
@@ -138,6 +214,14 @@ pub fn parts(said: &str) -> Option<Vec<String>> {
     };
     ((2..=6).contains(&v.len()) && v.iter().all(|p| alone(p))).then_some(v)
 }
+
+#[rustfmt::skip]
+const VERBS: &[&str] = &[
+        "open", "click", "tick", "untick", "check", "uncheck", "type", "write", "search", "press", "apply", "select", "choose", "pick",
+        "add", "remove", "go", "scroll", "save", "close", "send", "turn", "play", "pause", "copy", "paste", "switch", "set", "enable",
+        "disable", "submit", "start", "launch", "show", "hide", "expand", "zoom", "refresh", "delete", "put", "drag", "confirm",
+        "download", "read", "tell", "find", "watch", "like", "buy", "sort", "filter",
+];
 
 const KEYS: &[(&[&str], &str)] = &[
     (&["close tab", "close this tab", "close the tab"], "ctrl+w"),
@@ -240,14 +324,24 @@ fn one(raw: &str, apps: &Apps, cfg: &Config) -> Option<Step> {
     if let Some(q) = after(&["search the web for ", "google ", "search online for ", "web search for ", "search the internet for "]) {
         return Some(Step::Goto(cfg.web.search.replace("{}", &encode(q))));
     }
-    if let Some(p) = after(&["go to ", "open ", "visit ", "navigate to ", "browse to "]) {
-        if let Some(u) = address(p) {
+    if let Some(g) = site_search(s) {
+        return Some(g);
+    }
+    if let Some(p) = after(&["go to ", "go on ", "open ", "visit ", "navigate to ", "browse to "]) {
+        // "Open steam" means the app when there is one.
+        let app = apps.find(p).filter(|a| s.starts_with("open ") && crate::apps::clean(&a.name) == crate::apps::clean(p));
+        if let Some(u) = address(p).filter(|_| app.is_none()) {
             return Some(Step::Goto(u));
         }
     }
     if let Some(a) = after(&["open ", "launch ", "start ", "run ", "play "]) {
         if let Some(app) = apps.find(a).filter(|_| !s.starts_with("play ")) {
             return Some(Step::Open(app.name.clone()));
+        }
+        // These can only mean an app. Without one, say so instead of looking for it on the screen.
+        let kind = a.strip_prefix("the ").or(a.strip_prefix("a ")).or(a.strip_prefix("my ")).unwrap_or(a);
+        if ["text editor", "calculator", "terminal", "browser", "web browser", "file manager"].contains(&kind) {
+            return Some(Step::Open(kind.into()));
         }
         if let Some(g) = game(a) {
             // An installed one is better than a website.
@@ -403,6 +497,40 @@ mod tests {
         is("scroll down", "scroll down");
         is("Type Hello World.", "write \"Hello World.\"");
         is("open wikipedia", "goto wikipedia.org");
+    }
+
+    #[test]
+    fn searches_the_site_itself() {
+        let hf = "goto https://huggingface.co/models?search=qwen+4";
+        for s in [
+            "Go to Hugging Face and search for Qwen 4.", "go to huggingface and search qwen 4", "open hugging face, search for qwen 4",
+            "search for qwen 4 on hugging face", "search hugging face for qwen 4", "go to the hugging face website and look up qwen 4",
+            "On Hugging Face, search for Qwen 4", "go to huggingface.co and then find qwen 4", "please go on hugging face and search up qwen 4",
+        ] {
+            is(s, hf);
+        }
+        is("find a video about canoes on youtube", "goto https://www.youtube.com/results?search_query=canoes");
+        is("look up salt and pepper on wikipedia", "goto https://en.wikipedia.org/w/index.php?search=salt+and+pepper");
+        is("go to hugging face", "goto huggingface.co");
+        let (steps, more) = head("go to hugging face and search for qwen 4 and open the first one", &sample(), &Config::default());
+        assert_eq!((steps[0].show().as_str(), more), (hf, true));
+        assert_eq!(p("go to hugging face and search for qwen 4 and open the first one"), None);
+        for s in ["go to wikipedia and open the red panda article", "open the red panda page on wikipedia"] {
+            is(s, "goto https://en.wikipedia.org/w/index.php?search=red+panda");
+        }
+        assert_eq!(search_words("Go to Playmobil and search for a castle.").as_deref(), Some("castle"));
+        assert_eq!(search_words("open the shop, look up Rye Bread and add it").as_deref(), Some("Rye Bread"));
+        assert_eq!(search_words("search the shop for sourdough").as_deref(), Some("sourdough"));
+        assert_eq!(search_words("open the cart"), None);
+        assert!(ends_with_search("go to playmobil and search for castle") && !ends_with_search("search for rye and add it"));
+        for s in ["search for shoes in the search box", "find the contact page", "search for lamps", "find it on youtube"] {
+            assert_eq!(p(s), None, "{s}");
+        }
+        assert_eq!(unknown_place("go to playmobil and find a castle").as_deref(), Some("playmobil"));
+        assert_eq!(unknown_place("go to the playmobil website").as_deref(), Some("playmobil"));
+        for s in ["go to the breads page", "go to settings", "go to checkout", "go to hugging face", "go back", "go to workspace 2"] {
+            assert_eq!(unknown_place(s), None, "{s}");
+        }
     }
 
     #[test]

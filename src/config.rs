@@ -162,7 +162,7 @@ impl Default for Planner {
 }
 impl Default for Agent {
     fn default() -> Self {
-        Self { url: "http://192.168.4.144:8082/v1".into(), model: "ui-venus-2-9b".into(), image_width: 1024, timeout_s: 60.0, max_steps: 25 }
+        Self { url: "http://192.168.4.144:8082/v1".into(), model: "gui-owl-1.5-4b".into(), image_width: 1024, timeout_s: 60.0, max_steps: 25 }
     }
 }
 impl Default for Dexter {

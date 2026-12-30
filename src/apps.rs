@@ -16,6 +16,7 @@ pub struct App {
     wm_class: String,
 }
 
+#[derive(Default)]
 pub struct Apps(Vec<App>);
 
 /// What people call a kind of app, and the desktop category behind it.

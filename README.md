@@ -3,7 +3,7 @@
 Say what you want done on your Linux desktop, and it does it. Built for **Hyprland**, with **KDE Plasma 6** as the second home.
 
 - **LFM3-Omni-2B** is a thin planner, and finds what to click. One call turns your words and a screenshot into a few short steps.
-- **UI-Venus-2-9B** (optional) sees longer tasks through: it looks, takes one action, and looks again until the screen shows that it is done.
+- **GUI-Owl-1.5-4B** (optional) sees longer tasks through: it looks, takes one action, looks again, and checks the screen before it says that it is done.
 - **Dexter-1** draws drags, and stands in when LFM3 does not answer a click.
 - Common phrases use **no model at all**: opening apps and sites, tabs, windows, workspaces, volume, typing, scrolling.
 - Everything runs on your own network. By default it refuses model servers outside it.
@@ -61,31 +61,34 @@ Measured on Hyprland 0.57 at 1920x1080, with the models sharing one Tesla V100:
 |---|---|
 | Command reaching the running program | 0.2 ms |
 | Shortcuts, workspaces, typing, closing apps, pausing media | under 0.1 s |
+| "Go to hugging face and search for qwen 4", until the page is there | about 1 to 2 s |
 | Answering a question about the screen | about 0.8 s |
 | "Click the Filters button" | about 2 s |
 | "Add a sourdough to the cart" (plan, then click) | about 3 to 4 s |
 | "Open minecraft and launch the game", with a slow launcher | about 10 s |
-| Each step of a longer task with UI-Venus-2-9B | about 5 to 8 s |
+| Each step of a longer task with GUI-Owl-1.5-4B | about 4 to 6 s |
 
 Finding 81 buttons, links and icons on 12 real websites, by their accessible names (some of which are not visible):
 
 | | Hits | Time each |
 |---|---|---|
-| LFM3-Omni-2B, 1920 px wide (used) | 60 | 1.5 s |
+| LFM3-Omni-2B, 1920 px wide (used) | 60 | 1.6 s |
 | Dexter-1 | 39 | 1.1 to 1.8 s |
-| UI-Venus-2-9B, 1280 px wide | 65 | 3.7 s |
+| UI-Venus-1.5-2B, 1280 px wide | 63 | 1.2 s |
+| GUI-Owl-1.5-4B, 1280 px wide | 56 | |
+| Holo-3.1-4B, 1280 px wide | 67 | 2.6 s |
 
-## The larger model
+## The task model
 
-Without it, Sky Crash still opens games and presses Play in launchers. With it, it can also carry out tasks such as "find the video about canoes and play it", and tell a web game's Play button from the advertisements around it. It needs about 8 GB of GPU memory:
+Without it, Sky Crash still opens and searches well-known websites directly, opens games and presses Play in launchers. With it, it can also carry out tasks such as "search youtube for canoe building and play the first video", get past cookie notices, and tell a web game's Play button from the advertisements around it. It needs about 6 GB of GPU memory:
 
 ```bash
-hf download bartowski/UI-Venus-2-9B-GGUF UI-Venus-2-9B-Q4_K_M.gguf mmproj-UI-Venus-2-9B-f16.gguf --local-dir .
-llama-server -m UI-Venus-2-9B-Q4_K_M.gguf --mmproj mmproj-UI-Venus-2-9B-f16.gguf --alias ui-venus-2-9b \
-  -ngl 999 -fa on --jinja -c 32768 -np 1 -b 2048 -ub 2048 --image-max-tokens 2200 --host 0.0.0.0 --port 8082
+hf download mradermacher/GUI-Owl-1.5-4B-Instruct-GGUF GUI-Owl-1.5-4B-Instruct.Q4_K_M.gguf GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf --local-dir .
+llama-server -m GUI-Owl-1.5-4B-Instruct.Q4_K_M.gguf --mmproj GUI-Owl-1.5-4B-Instruct.mmproj-f16.gguf --alias gui-owl-1.5-4b \
+  -ngl 999 -fa on --jinja -c 12288 -np 1 -b 2048 -ub 1024 --image-max-tokens 1300 --host 0.0.0.0 --port 8082
 ```
 
-Sky Crash notices when it is running. Its authors have not settled the license of the weights yet, so check that before any commercial use.
+Sky Crash notices when it is running. The model is MIT licensed. In 30 runs of ten tasks on live websites and a mock game launcher, 28 were carried out.
 
 ## Configure
 
@@ -106,15 +109,15 @@ These checks look at what a step says. They are a safety net and not a guarantee
 3. Otherwise the planner streams its steps, limited by a grammar to what this goal can need, and the first step starts as soon as its line is complete.
 4. For a click, LFM3 names a point on a sharp screenshot. What is under that point is read back before the button goes down, so a near miss on something like "Delete" asks first.
 5. If the plan needs a new screen, it waits for the screen to settle, looks, and plans again.
-6. Opening a game or a launcher goes on until its Play button has been pressed. Longer tasks go to the larger model when it is running, and so does anything the planner gets stuck on.
+6. Opening a game or a launcher goes on until its Play button has been pressed. Longer tasks go to the task model when it is running, and so does anything the planner gets stuck on.
 
 The HUD lets clicks through, and is painted out of every screenshot so the models never read it.
 
 ## Limits
 
 - Small unlabelled icons are the hardest targets; expect some misses on busy pages.
-- A 2B planner is good at short goals and loses the thread on long ones. The larger model is much better at them, and slower.
-- "Done" from the planner means every step was carried out, not that the result was checked. The larger model does look at the result.
+- A 2B planner is good at short goals and loses the thread on long ones. The task model is much better at them, and slower.
+- After a task of several parts, the screen is checked before Sky Crash says "Done". When it cannot tell, it says so. The planner alone misjudges about one screen in five; the task model rarely does.
 - On KDE, moving the mouse does not stop a run, because KWin does not report the pointer position.
 
 ## Build

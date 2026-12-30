@@ -14,9 +14,9 @@ max_looks = 6                               # screens it may look at within one 
 url = "ws://192.168.4.144:8767/ws"          # over WireGuard: ws://172.17.0.3:8767/ws
 timeout_s = 15.0
 
-[agent]                                     # optional: UI-Venus-2-9B sees longer tasks through
+[agent]                                     # optional: GUI-Owl-1.5-4B sees longer tasks through
 url = "http://192.168.4.144:8082/v1"        # over WireGuard: http://172.17.0.3:8082/v1; "" = never
-model = "ui-venus-2-9b"
+model = "gui-owl-1.5-4b"
 image_width = 1024
 timeout_s = 60.0
 max_steps = 25

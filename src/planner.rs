@@ -44,19 +44,6 @@ const EXAMPLES: &[(&str, &str, &str, &str)] = &[
     ("open settings and turn on dark mode", "Settings", "open settings; click the \"Dark\" option", "done"),
 ];
 
-/// Well-known names that mean a website even without a dot.
-#[rustfmt::skip]
-const SITES: &[(&str, &str)] = &[
-    ("wikipedia", "wikipedia.org"), ("youtube", "youtube.com"), ("github", "github.com"), ("gmail", "mail.google.com"),
-    ("google", "google.com"), ("reddit", "reddit.com"), ("amazon", "amazon.com"), ("hacker news", "news.ycombinator.com"),
-    ("google maps", "maps.google.com"), ("netflix", "netflix.com"), ("twitter", "x.com"), ("duckduckgo", "duckduckgo.com"),
-    ("stack overflow", "stackoverflow.com"), ("chatgpt", "chatgpt.com"), ("claude", "claude.ai"),
-];
-
-pub fn site(name: &str) -> Option<&'static str> {
-    SITES.iter().find(|s| s.0 == name).map(|s| s.1)
-}
-
 /// The planner may only write steps that make sense for this goal, which removes whole classes of
 /// mistakes: made-up web addresses, apps that are not installed, stray Enter presses.
 ///
@@ -79,7 +66,7 @@ pub fn grammar(goal: &str, apps: &[String], must_act: bool, answer: bool) -> Str
             !a.is_empty() && b.len() >= 2 && b.chars().next().is_some_and(char::is_alphabetic)
         })
     });
-    if dotted || SITES.iter().any(|s| l.contains(s.0)) || ["website", "site", "web"].iter().any(|w| word(w)) {
+    if dotted || crate::sites::mentioned(&l) || ["website", "site", "web"].iter().any(|w| word(w)) {
         steps.push(r#""goto " url"#);
     }
     if !apps.is_empty() {
@@ -181,6 +168,7 @@ impl Planner {
         let img = format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg));
         let body = json!({
             "model": self.cfg.model, "temperature": 0, "max_tokens": 24, "cache_prompt": true, "grammar": grammar,
+            "chat_template_kwargs": {"enable_thinking": false},
             "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": img}}, {"type": "text", "text": text}]}],
         });
         let v: Value = serde_json::from_str(&self.post(&body)?.body_mut().read_to_string()?)?;
@@ -195,6 +183,12 @@ impl Planner {
     /// Whether something is on the screen. Reliable for things as plain as a Play button.
     pub fn sees(&self, what: &str, jpeg: &[u8]) -> Result<bool> {
         let ask = format!("Is there {what} on this screen? Answer yes or no.");
+        Ok(self.look(jpeg, &ask, r#"root ::= "yes" | "no" | "Yes" | "No""#)?.eq_ignore_ascii_case("yes"))
+    }
+
+    /// Whether the screen shows that a request has been carried out.
+    pub fn finished(&self, goal: &str, jpeg: &[u8]) -> Result<bool> {
+        let ask = format!("Task: \"{}\". Does this screen show that the whole task is finished? Answer yes or no.", goal.replace('"', "'"));
         Ok(self.look(jpeg, &ask, r#"root ::= "yes" | "no" | "Yes" | "No""#)?.eq_ignore_ascii_case("yes"))
     }
 
