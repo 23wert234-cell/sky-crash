@@ -925,6 +925,11 @@ impl Engine {
             let mut shown = describe(&act, &thought);
             self.hud.show(Mode::Acting, title, &shown);
             let mut note = String::new();
+            let aim = match &act {
+                Act::Mouse(_, p) | Act::Fill(p, _) => self.closer(&shot, view.to_screen(p.0, p.1), &thought),
+                _ => (0.0, 0.0),
+            };
+            halted(stop)?;
             let step = match act {
                 Act::Finished(_) if !answer && !doubted && !self.agent.finished(goal, &win.title, &view.jpeg)? => {
                     doubted = true;
@@ -948,7 +953,7 @@ impl Engine {
                     std::thread::sleep(Duration::from_millis(1200));
                     None
                 }
-                Act::Mouse(_, p) | Act::Fill(p, _) if !reflex::about_browser(goal) && toolbar(&win, shot.rect, view.to_screen(p.0, p.1)) => {
+                Act::Mouse(..) | Act::Fill(..) if !reflex::about_browser(goal) && toolbar(&win, shot.rect, aim) => {
                     strays += 1;
                     if strays > 3 {
                         bail!("I'm stuck: I can't find what I need on this page");
@@ -956,8 +961,8 @@ impl Engine {
                     past.push(Turn { reply, note: "Not clicked: that belongs to the browser itself, not to the page. Its menu, tabs, address bar and extensions are no part of the task. Use what is on the page, or Search to open another website.".into() });
                     continue;
                 }
-                Act::Mouse(g, p) => {
-                    let mut at = view.to_screen(p.0, p.1);
+                Act::Mouse(g, _) => {
+                    let mut at = aim;
                     if g != Gesture::Hover {
                         let mut label = lock(&self.scaler).closeup(&shot, at.0, at.1).and_then(|j| self.planner.label(&j));
                         // Judge a click by what is really under it, and by what the model says it is.
@@ -1051,8 +1056,8 @@ impl Engine {
                 }
                 Act::Scroll(n) => Some(Step::Scroll(n)),
                 Act::Type(t) => Some(Step::Write(t)),
-                Act::Fill(p, t) => {
-                    let at = view.to_screen(p.0, p.1);
+                Act::Fill(_, t) => {
+                    let at = aim;
                     let send = t.ends_with('\n');
                     let text = t.trim_end().to_string();
                     let field = "the field".to_string();
@@ -1156,6 +1161,15 @@ impl Engine {
         let r = f(&mut hands);
         hands.desk.release_all();
         r
+    }
+
+    /// Looks again from close by before clicking. The first aim is often one small icon off.
+    fn closer(&self, shot: &Shot, at: (f64, f64), what: &str) -> (f64, f64) {
+        let near = || -> Result<Option<(f64, f64)>> {
+            let v = lock(&self.scaler).around(shot, at.0, at.1)?;
+            Ok(self.agent.find(what.trim().trim_end_matches('.'), &v.jpeg)?.map(|p| v.to_screen(p.0, p.1)))
+        };
+        near().ok().flatten().unwrap_or(at)
     }
 
     /// Waits until the screen stops changing, at most about a second.

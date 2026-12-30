@@ -135,6 +135,19 @@ impl Scaler {
         })
     }
 
+    /// The surroundings of a point, enlarged, for aiming a second time: on a picture of the whole
+    /// screen, a star and the checkbox beside it are only a few pixels apart.
+    pub fn around(&mut self, s: &Shot, x: f64, y: f64) -> Result<View> {
+        let k = s.w as f64 / s.rect.w;
+        let (w, h) = (480f64.min(s.rect.w), 270f64.min(s.rect.h));
+        let left = (x - s.rect.x - w / 2.0).clamp(0.0, s.rect.w - w);
+        let top = (y - s.rect.y - h / 2.0).clamp(0.0, s.rect.h - h);
+        let (pw, ph) = ((w * 2.0).round() as u32, (h * 2.0).round() as u32);
+        let px = self.scale(s, Some([left * k, top * k, w * k, h * k]), pw, ph, FilterType::Lanczos3)?;
+        let screen = Rect { x: s.rect.x + left, y: s.rect.y + top, w, h };
+        Ok(View { jpeg: jpeg(&px, pw, ph, 88, SamplingFactor::R_4_4_4)?, w: pw, h: ph, inner: [0.0, 0.0, pw as f64, ph as f64], screen, thumb: vec![] })
+    }
+
     /// A close-up of what is around a point on the desktop.
     pub fn closeup(&mut self, s: &Shot, x: f64, y: f64) -> Result<Vec<u8>> {
         let k = s.w as f64 / s.rect.w;
