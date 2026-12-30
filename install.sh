@@ -88,6 +88,16 @@ if [ ! -f "$CONFIG" ]; then
   if [ -n "$here" ]; then cp "$here/config.example.toml" "$CONFIG"; else curl -fsSL "$RAW/config.example.toml" -o "$CONFIG"; fi
 fi
 
+# Super+Space is the app launcher in HyDE and many other Hyprland setups. Super+D is free there.
+# Keys you chose yourself are left alone.
+case "${XDG_CURRENT_DESKTOP:-}" in
+  *Hyprland*)
+    sed -i --follow-symlinks -E \
+      -e 's/^(listen = )"SUPER\+SPACE"    /\1"SUPER+D"        /' \
+      -e 's/^(hud = )"SUPER\+SHIFT\+SPACE"    /\1"SUPER+SHIFT+D"        /' "$CONFIG"
+    ;;
+esac
+
 # --- app entry ---
 if [ -n "$here" ]; then cp "$here/assets/sky-crash.svg" "$ICONS/"; else curl -fsSL "$RAW/assets/sky-crash.svg" -o "$ICONS/sky-crash.svg"; fi
 # KWin grants input and screenshots by matching the running binary to this Exec line.
@@ -144,4 +154,5 @@ if [ -n "${WAYLAND_DISPLAY:-}" ]; then
 fi
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) say "Add $BIN_DIR to your PATH to use the sky-crash command." ;; esac
 say ""
-say "Ready. Press Super+Space and talk."
+key="$(sed -nE 's/^listen = "([^"]+)".*/\1/p' "$CONFIG" | head -1)"
+say "Ready. Press ${key:-SUPER+SPACE} and talk."

@@ -17,13 +17,13 @@ No root, no ydotool, no `input` group. It installs one static binary, an app ent
 
 ## Use
 
-| Key | What it does |
-|---|---|
-| **Super+Space** | Tap and talk, or hold while you talk. Also means "yes" when it asks something. |
-| **Super+Escape** | Stop everything. Also means "no". |
-| **Super+Shift+Space** | Hide or show the HUD |
+| Hyprland | KDE | What it does |
+|---|---|---|
+| **Super+D** | **Super+Space** | Tap and talk, or hold while you talk. Also means "yes" when it asks something. |
+| **Super+Escape** | **Super+Escape** | Stop everything. Also means "no". |
+| **Super+Shift+D** | **Super+Shift+Space** | Hide or show the HUD |
 
-Hyprland keeps your own bindings: if a key is taken, Sky Crash says so and leaves it alone. On KDE, change the keys in System Settings › Shortcuts.
+The Hyprland keys do not clash with Hyprland's or HyDE's defaults. If you have bound one of them yourself, Sky Crash says so and leaves yours alone; pick another under `[hotkeys]` in the config. On KDE, change the keys in System Settings › Shortcuts.
 
 From a terminal or script:
 
