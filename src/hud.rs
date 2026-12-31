@@ -42,6 +42,8 @@ struct State {
     /// Where the pill is on the desktop, for masking it out of screenshots.
     rect: Option<Rect>,
     quit: bool,
+    /// At the top for now, whatever the settings say.
+    top: bool,
 }
 
 #[derive(Clone)]
@@ -110,6 +112,10 @@ impl Hud {
         self.edit(|s| s.hidden = !s.hidden);
         !self.lock().hidden
     }
+    /// Out of the way of a game's own bar at the bottom of the screen.
+    pub fn on_top(&self, top: bool) {
+        self.edit(|s| s.top = top);
+    }
     pub fn visible(&self) -> bool {
         !self.lock().hidden
     }
@@ -135,6 +141,7 @@ struct Surf {
     layer: lsf::ZwlrLayerSurfaceV1,
     size: (u32, u32),
     ready: bool,
+    top: bool,
 }
 
 struct W {
@@ -317,6 +324,7 @@ impl Ui {
             self.unmap();
             return Ok(true);
         };
+        let top = self.cfg.position == Edge::Top || self.hud.lock().top;
         let Some(pen) = &self.pen else { return Ok(true) };
         let pic = pen.paint(&look);
         let size = (pic.width() / SCALE, pic.height() / SCALE);
@@ -327,7 +335,7 @@ impl Ui {
                 let wl = self.comp.create_surface(&qh, ());
                 // No output given: it opens on the monitor in use.
                 let layer = shell.get_layer_surface(&wl, None, ls::Layer::Overlay, "sky-crash".into(), &qh, ());
-                layer.set_anchor(if self.cfg.position == Edge::Top { lsf::Anchor::Top } else { lsf::Anchor::Bottom });
+                layer.set_anchor(if top { lsf::Anchor::Top } else { lsf::Anchor::Bottom });
                 layer.set_margin(self.cfg.margin, 0, self.cfg.margin, 0);
                 layer.set_exclusive_zone(-1);
                 layer.set_keyboard_interactivity(lsf::KeyboardInteractivity::None);
@@ -336,9 +344,13 @@ impl Ui {
                 wl.set_input_region(Some(&none));
                 none.destroy();
                 wl.set_buffer_scale(SCALE as i32);
-                self.w.surf.insert(Surf { wl, layer, size: (0, 0), ready: false })
+                self.w.surf.insert(Surf { wl, layer, size: (0, 0), ready: false, top })
             }
         };
+        if surf.top != top {
+            surf.layer.set_anchor(if top { lsf::Anchor::Top } else { lsf::Anchor::Bottom });
+            surf.top = top;
+        }
         if surf.size != size {
             surf.layer.set_size(size.0, size.1);
             surf.size = size;
@@ -364,7 +376,7 @@ impl Ui {
             // Always at least the running size, so masking does not depend on what is showing.
             let (w, h) = ((size.0 as f64).max(RUN.0 as f64), (size.1 as f64).max(RUN.1 as f64));
             let m = self.cfg.margin as f64;
-            let y = if self.cfg.position == Edge::Top { o.y + m } else { o.y + o.h - m - h };
+            let y = if top { o.y + m } else { o.y + o.h - m - h };
             // A few pixels extra for rounding on scaled monitors.
             Rect { x: o.x + (o.w - w) / 2.0 - 2.0, y: y - 2.0, w: w + 4.0, h: h + 4.0 }
         });

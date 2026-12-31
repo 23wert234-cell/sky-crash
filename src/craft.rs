@@ -186,6 +186,15 @@ fn clear() {
     Command::new("wl-copy").arg("--clear").stdout(Stdio::null()).stderr(Stdio::null()).status().ok();
 }
 
+/// Lava glows orange like little else. This only sees what is in view.
+pub fn lava(s: &Shot) -> Result<()> {
+    let hot = s.px.chunks_exact(4).step_by(97).filter(|p| p[2] > 190 && (70..170).contains(&p[1]) && p[0] < 60).count();
+    if hot * 97 * 100 > s.w * s.h * 6 {
+        bail!("I stopped, because I think I see lava");
+    }
+    Ok(())
+}
+
 /// Holds keys and buttons for the game, and lets go of all of them at the end, whatever happens.
 pub struct Player<'a> {
     desk: &'a Desk,
@@ -354,14 +363,19 @@ impl<'a> Player<'a> {
         Ok(())
     }
 
-    /// Lava glows orange like little else. This only sees what is in view.
     fn careful(&self) -> Result<()> {
-        let s = (self.look)()?;
-        let hot = s.px.chunks_exact(4).step_by(97).filter(|p| p[2] > 190 && (70..170).contains(&p[1]) && p[0] < 60).count();
-        if hot * 97 * 100 > s.w * s.h * 6 {
-            bail!("I stopped, because I think I see lava");
-        }
-        Ok(())
+        lava(&(self.look)()?)
+    }
+
+    /// How far the view turns for one unit of mouse movement. None when the game does not say, as
+    /// with a menu open.
+    pub fn sensitivity(&mut self) -> Result<Option<f64>> {
+        let Some(at) = self.spot()? else { return Ok(None) };
+        self.swing(60.0, 0.0)?;
+        let Some(now) = self.spot()? else { return Ok(None) };
+        self.swing(-60.0, 0.0)?;
+        let r = turn(now.yaw - at.yaw) / 60.0;
+        Ok((0.004..2.0).contains(&r).then_some(r))
     }
 
     /// Walks towards a point; true when it was reached, false when something is in the way.

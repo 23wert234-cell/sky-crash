@@ -11,6 +11,7 @@ pub struct Config {
     pub dexter: Dexter,
     pub agent: Agent,
     pub maker: Maker,
+    pub player: Player,
     pub asr: Asr,
     pub speech: Speech,
     pub hud: Hud,
@@ -61,6 +62,18 @@ pub struct Maker {
     pub reviews: usize,
     /// Where results are saved. Empty: "Sky Crash" in your documents folder.
     pub folder: String,
+    pub timeout_s: f64,
+}
+
+/// A game-playing model that plays Minecraft by itself. Optional too.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Player {
+    /// Empty: never used.
+    pub url: String,
+    pub model: String,
+    /// How long it plays when you do not say.
+    pub seconds: f64,
     pub timeout_s: f64,
 }
 
@@ -187,6 +200,11 @@ impl Default for Maker {
         Self { url: "http://192.168.4.144:8083/v1".into(), model: "maker".into(), thinking: "off".into(), reviews: 1, folder: String::new(), timeout_s: 1200.0 }
     }
 }
+impl Default for Player {
+    fn default() -> Self {
+        Self { url: "http://192.168.4.144:8084/v1".into(), model: "script2play-4b".into(), seconds: 60.0, timeout_s: 10.0 }
+    }
+}
 impl Default for Dexter {
     fn default() -> Self {
         Self { url: "ws://192.168.4.144:8767/ws".into(), timeout_s: 15.0 }
@@ -261,7 +279,7 @@ pub fn parse(text: &str) -> Result<Config> {
     let c: Config = toml::from_str(text)?;
     if !c.safety.allow_remote {
         for (name, url) in
-            [("planner", &c.planner.url), ("agent", &c.agent.url), ("maker", &c.maker.url), ("dexter", &c.dexter.url), ("asr", &c.asr.url), ("speech", &c.speech.url)]
+            [("planner", &c.planner.url), ("agent", &c.agent.url), ("maker", &c.maker.url), ("player", &c.player.url), ("dexter", &c.dexter.url), ("asr", &c.asr.url), ("speech", &c.speech.url)]
         {
             if !url.is_empty() && !is_local(url) {
                 bail!("{name}.url {url} is outside the local network; set safety.allow_remote = true to send your screen or voice there");
@@ -308,6 +326,7 @@ mod tests {
         assert_eq!(c.dexter.url, d.dexter.url);
         assert_eq!((c.agent.url, c.agent.image_width), (d.agent.url, d.agent.image_width));
         assert_eq!((c.maker.url, c.maker.thinking, c.maker.reviews), (d.maker.url, d.maker.thinking, d.maker.reviews));
+        assert_eq!((c.player.url, c.player.seconds), (d.player.url, d.player.seconds));
         assert_eq!((c.planner.click, c.planner.click_width), (d.planner.click, d.planner.click_width));
         assert_eq!(c.asr.vad_rms_threshold, d.asr.vad_rms_threshold);
         assert_eq!(c.hotkeys.listen, d.hotkeys.listen);

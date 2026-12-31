@@ -135,6 +135,16 @@ impl Scaler {
         })
     }
 
+    /// A game's window as its player model saw games: 640x360, with the sides of wider windows cut off.
+    pub fn game(&mut self, s: &Shot, window: Option<&Rect>) -> Result<Vec<u8>> {
+        let r = window.and_then(|w| w.intersect(&s.rect)).filter(|r| r.w > 100.0 && r.h > 100.0).unwrap_or(s.rect);
+        let k = s.w as f64 / s.rect.w;
+        let w = r.w.min(r.h * 16.0 / 9.0);
+        let left = r.x - s.rect.x + (r.w - w) / 2.0;
+        let px = self.scale(s, Some([left * k, (r.y - s.rect.y) * k, w * k, r.h * k]), 640, 360, FilterType::Lanczos3)?;
+        jpeg(&px, 640, 360, 88, SamplingFactor::R_4_2_0)
+    }
+
     /// The surroundings of a point, enlarged, for aiming a second time: on a picture of the whole
     /// screen, a star and the checkbox beside it are only a few pixels apart.
     pub fn around(&mut self, s: &Shot, x: f64, y: f64) -> Result<View> {

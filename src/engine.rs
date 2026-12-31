@@ -35,6 +35,7 @@ pub struct Engine {
     dexter: Mutex<Dexter>,
     agent: Agent,
     maker: Maker,
+    mind: crate::play::Mind,
     scaler: Mutex<Scaler>,
     apps: RwLock<Apps>,
     /// Where a pending question wants its answer.
@@ -155,6 +156,7 @@ impl Engine {
             planner: Planner::new(cfg.planner.clone()),
             agent: Agent::new(cfg.agent.clone()),
             maker: Maker::new(cfg.maker.clone()),
+            mind: crate::play::Mind::new(cfg.player.clone()),
             dexter: Mutex::new(Dexter::new(cfg.dexter.clone())),
             scaler: Mutex::new(Scaler::new()),
             apps: RwLock::new(Apps::load()),
@@ -247,6 +249,17 @@ impl Engine {
         let result = (|| -> Result<String> {
             let shortcut = reflex::shortcut(&self.cfg, goal).map(|i| &self.cfg.shortcuts[i]);
             let goal = shortcut.map(|s| s.goal.as_str()).filter(|g| !g.is_empty()).unwrap_or(goal);
+            if let Some(job) = crate::play::task(goal).filter(|_| shortcut.is_none()) {
+                if crate::craft::in_front(&self.desk().active_window()) {
+                    if self.mind.ready() {
+                        r.first_action = t0.elapsed().as_secs_f64();
+                        return self.play(&job, goal, &title, stop, &mut r);
+                    }
+                    if crate::craft::parse(goal).is_none() {
+                        bail!("The model that plays Minecraft is not running at {}", self.cfg.player.url);
+                    }
+                }
+            }
             if let Some((name, open)) = crate::install::wanted(goal).filter(|_| shortcut.is_none()) {
                 return self.install(&name, open, &title, stop, &mut r);
             }
@@ -268,7 +281,7 @@ impl Engine {
                 }
             }
             if shortcut.is_none() && crate::craft::beyond(goal) && !goal.contains(" on ") && crate::craft::in_front(&self.desk().active_window()) {
-                bail!("I can't do that in Minecraft. I can walk, turn, jump, mine what you look at, go to coordinates, dig down to a level, and dig tunnels");
+                bail!("I can't do that in Minecraft. I can get wood, stone and ores that are near, hunt animals and monsters, craft simple things, walk, mine what you look at, go to coordinates, and dig stairs and tunnels");
             }
             let quick = shortcut.and_then(reflex::shortcut_steps).or_else(|| reflex::parse(goal, &apps, &self.cfg));
             if let Some(steps) = quick {
@@ -474,6 +487,28 @@ impl Engine {
             std::thread::sleep(Duration::from_millis(250));
         }
         Ok(Some(format!("I started {} in Prism Launcher, but its window has not come up yet", one.name)))
+    }
+
+    /// The player model takes over the keyboard and the mouse for one job.
+    fn play(&self, job: &crate::play::Task, goal: &str, title: &str, stop: &Stop, r: &mut Report) -> Result<String> {
+        let desk = self.desk();
+        self.hud.show(Mode::Acting, title, "");
+        self.hud.on_top(true);
+        desk.show_pointer(true);
+        let look = || self.shot();
+        let done = crate::craft::Player::new(&desk, stop, &look)
+            .sensitivity()
+            .and_then(|ratio| crate::play::play(&self.mind, &desk, stop, job, ratio, &look, &mut |s| self.hud.show(Mode::Acting, title, s)));
+        desk.show_pointer(false);
+        self.hud.on_top(false);
+        halted(stop)?;
+        let p = done?;
+        r.steps.push(goal.to_string());
+        eprintln!("played {:?}: {} moves in {:.0} s, {:.2} s to think", job.words, p.moves, p.seconds, p.think);
+        if p.rested {
+            return Ok("I think that is done".into());
+        }
+        Ok(format!("I played for {:.0} seconds. Say it again to go on", p.seconds))
     }
 
     fn install(&self, name: &str, open: bool, title: &str, stop: &Stop, r: &mut Report) -> Result<String> {

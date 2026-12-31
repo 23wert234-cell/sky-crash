@@ -61,7 +61,9 @@ do = "open firefox and go to github.com"
 
 ### Minecraft
 
-With [Prism Launcher](https://prismlauncher.org) installed, "play minecraft" or "open minecraft and launch the game" starts the instance you played last, and "launch my skyblock instance" starts that one. While you play, these work in the normal game, without mods: "walk forward 10 blocks", "turn around", "look down", "jump", "mine this", "keep mining", "eat", "slot 3", "open my inventory", "go to 100 -200", "dig down to level 11", "dig a tunnel 30 blocks long", "where am I". It needs `wl-clipboard`: the game tells Sky Crash where you are through F3+C. What you had copied is put back, and the positions are removed from cliphist. It does not fight, does not look for ores, and only sees lava that is in view, so mind what you carry. "Stop" lets go of everything.
+With [Prism Launcher](https://prismlauncher.org) installed, "play minecraft" or "open minecraft and launch the game" starts the instance you played last, and "launch my skyblock instance" starts that one. While you play, these work in the normal game, without mods: "walk forward 10 blocks", "turn around", "look down", "jump", "mine this", "keep mining", "eat", "slot 3", "open my inventory", "go to 100 -200", "dig down to level 11", "dig a tunnel 30 blocks long", "where am I". It needs `wl-clipboard`: the game tells Sky Crash where you are through F3+C. What you had copied is put back, and the positions are removed from cliphist. It only sees lava that is in view, so mind what you carry. "Stop" lets go of everything.
+
+With the [Minecraft model](#the-minecraft-model) running, it also plays by itself, one job at a time: "get wood", "get coal", "kill a sheep", "craft a chest", "smelt iron", "open the crafting table", "get wood for 3 minutes". It plays for 60 seconds unless you say how long, and stops early when the model has nothing left to do.
 
 "Open minecraft" only opens Prism, and "install minecraft" installs Prism. For Mojang's own launcher, say "install the official minecraft launcher".
 
@@ -119,6 +121,17 @@ llama-server -m GUI-Owl-1.5-4B-Instruct.Q4_K_M.gguf --mmproj GUI-Owl-1.5-4B-Inst
 ```
 
 Sky Crash notices when it is running. The model is MIT licensed. In 30 runs of ten tasks on live websites and a mock game launcher, 28 were carried out.
+
+## The Minecraft model
+
+[Script2Play-4B](https://huggingface.co/GameIntelligenceLab/Script2Play-4B) looks at the game and answers with the next 0.2 seconds of keys and mouse, over and over. It needs no mods and no cheats. Its authors state no license, so this repository only says how to run it: download it, convert it with llama.cpp's `convert_hf_to_gguf.py` (once as it is, once with `--mmproj`), quantize the first file to Q4_K_M, and start it. It needs about 4 GB of GPU memory:
+
+```bash
+llama-server -m Script2Play-4B-Q4_K_M.gguf --mmproj Script2Play-4B-mmproj.gguf --alias script2play-4b \
+  -ngl 999 -fa on --jinja -c 4096 -np 1 -b 1024 -ub 1024 --special --host 0.0.0.0 --port 8084
+```
+
+What to expect: in one run of ten jobs in real Minecraft 1.16.5 at normal speed, with 60 seconds each and about 1 second per answer, it did seven: oak and birch logs, coal, dirt, a sheep, slabs and a chest. It missed a cow, a zombie and opening a crafting table. Each job began near its target, with the right tool or ingredients at hand; finding things far away is much harder for it. A faster GPU helps, most of all in fights. It does not plan: "get an iron pickaxe" does not make it gather the wood and iron first. It never presses the drop key. Use the normal field of view (70) and a wide window or full screen.
 
 ## The maker model
 

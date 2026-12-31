@@ -1,6 +1,6 @@
 [package]
 name = "sky-crash"
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Voice-driven desktop control for Hyprland and KDE Plasma: LFM3-Omni plans, Dexter-1 moves the mouse"

@@ -167,6 +167,8 @@ struct Wl {
     kbd_ready: bool,
     pos: Option<(f64, f64)>,
     last_out: usize,
+    /// Draw the mouse pointer into screenshots.
+    pointer: bool,
     held: Vec<u32>,
     t0: Instant,
 }
@@ -227,6 +229,7 @@ impl Desk {
             kbd_ready: false,
             pos: None,
             last_out: 0,
+            pointer: false,
             held: vec![],
             t0: Instant::now(),
             q,
@@ -279,6 +282,11 @@ impl Desk {
             wl.st.outs[i].rect = shot.rect;
         }
         Ok(shot)
+    }
+
+    /// Whether screenshots show the mouse pointer. A game in a menu needs it.
+    pub fn show_pointer(&self, on: bool) {
+        self.wl().pointer = on;
     }
 
     pub fn active_window(&self) -> Window {
@@ -630,7 +638,7 @@ impl Wl {
         let out = self.st.outs.get(i).context("no monitors")?;
         let rect = out.rect;
         self.st.frame = Frame::default();
-        let frame = self.copy.as_ref().context("no screencopy")?.capture_output(0, &out.wl, &qh, ());
+        let frame = self.copy.as_ref().context("no screencopy")?.capture_output(i32::from(self.pointer), &out.wl, &qh, ());
         while !self.st.frame.ready_to_copy && self.st.frame.done.is_none() {
             self.q.blocking_dispatch(&mut self.st)?;
         }

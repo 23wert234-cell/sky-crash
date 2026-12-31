@@ -29,6 +29,12 @@ reviews = 1                                 # how often it looks at a 3D model a
 folder = ""                                 # where results go; empty = "Sky Crash" in your documents
 timeout_s = 1200.0
 
+[player]                                    # optional: plays Minecraft by itself, without mods
+url = "http://192.168.4.144:8084/v1"        # over WireGuard: http://172.17.0.3:8084/v1; "" = never
+model = "script2play-4b"
+seconds = 60.0                              # how long it plays when you do not say
+timeout_s = 10.0
+
 [asr]                                       # voice input
 url = "http://192.168.4.137:8010/v1"
 model = "cohere-transcribe-2.0"
